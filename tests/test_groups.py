@@ -152,6 +152,12 @@ def test_grouped_adaptation_is_per_group():
     assert float((gr.max(1).values / gr.min(1).values).max()) < 2.0, gr
     acc = (res.state.diagnostics.group_local_accepts.double() / res.state.diagnostics.group_local_attempts.clamp(min=1))[:, 1:]
     assert (acc - 0.234).abs().max() < 0.06, acc
+    # preconditioner is per group: the cold-slot variance estimate must follow each group's
+    # own posterior variance (sigma_g^2 / (sigma_g^2 + 1) per coordinate), in group order
+    post_var = torch.tensor([float(m.moments(gi, 1.0)[1][0]) for gi in range(G)], dtype=F64)
+    cold_pre = st.precond_diag[:, -1].mean(1)
+    assert torch.all(cold_pre.diff() > 0) and torch.all(post_var.diff() > 0)
+    torch.testing.assert_close(cold_pre, post_var, rtol=0.35, atol=0.0)
     x = res.samples.view(3000, G, Bg, 2)
     for gi in range(G):
         mu, v = m.moments(gi, 1.0)
@@ -171,3 +177,15 @@ def test_grouped_checkpoint_roundtrip(tmp_path):
     st2 = b.restore(torch.load(tmp_path / "c.pt", weights_only=False))
     assert torch.equal(st2.betas, st.betas) and torch.equal(b.betas, st.betas)
     assert torch.equal(a.sample(st, 10).samples, b.sample(st2, 10).samples)
+
+
+def test_grouped_predicted_round_trip_is_per_group():
+    from nrptorch import Diagnostics
+    d = Diagnostics.zeros(4, 3, "cpu", G=2)
+    d = d.__class__(**{**d.__dict__,
+                       "edge_attempts": torch.tensor([10, 10]), "edge_rejection_sum": torch.tensor([4.5, 4.5], dtype=F64),
+                       "group_edge_attempts": torch.tensor([[5, 5], [5, 5]]),
+                       "group_edge_rejection_sum": torch.tensor([[0.0, 0.0], [4.5, 4.5]], dtype=F64),
+                       "n_sweeps": 1})
+    s = d.summary("deo")
+    assert abs(s["predicted_round_trip_rate"] - 0.5 * (0.5 + 1 / (2 + 2 * 2 * 9))) < 1e-12

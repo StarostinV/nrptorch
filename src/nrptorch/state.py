@@ -100,9 +100,9 @@ class Diagnostics:
             round_trips_per_ladder=self.round_trips.cpu(),
             round_trip_rate=float(self.round_trips.sum()) / (n * B),
         )
-        if exchange == "deo" and torch.isfinite(r).all():
-            out["predicted_round_trip_rate"] = float(1.0 / (2.0 + 2.0 * (r / (1 - r)).sum()))
         G = self.group_edge_attempts.shape[0]
+        if exchange == "deo" and torch.isfinite(r).all() and G == 1:
+            out["predicted_round_trip_rate"] = float(1.0 / (2.0 + 2.0 * (r / (1 - r)).sum()))
         if G > 1:
             ga = self.group_edge_attempts.double().cpu()
             gr = self.group_edge_rejection_sum.double().cpu() / ga.clamp(min=1)
@@ -111,6 +111,11 @@ class Diagnostics:
             out["group_barrier_estimate"] = torch.nansum(gr, 1)  # (G,)
             Bg = B // G
             out["group_round_trip_rate"] = self.round_trips.cpu().view(G, Bg).sum(1).double() / (n * Bg)
+            if exchange == "deo" and torch.isfinite(gr).all():
+                # the formula is nonlinear in r: predict per group, then average
+                pred = 1.0 / (2.0 + 2.0 * (gr / (1 - gr)).sum(1))
+                out["group_predicted_round_trip_rate"] = pred
+                out["predicted_round_trip_rate"] = float(pred.mean())
         return out
 
 
