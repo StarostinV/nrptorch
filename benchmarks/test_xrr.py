@@ -119,7 +119,7 @@ def test_batched_stretch_move_equals_torchemcee():
     mine = []
     for _ in range(steps):
         rand = EN.draw_like_torchemcee(W, "cpu", F64)
-        coords, logp, _ = EN.stretch_step(coords, logp, lp, rand)
+        coords, logp, _, _ = EN.stretch_step(coords, logp, lp, rand)
         mine.append(coords[0].clone())
     mine = torch.stack(mine)
     assert ref_chain.shape == mine.shape
@@ -141,7 +141,7 @@ def test_batched_stretch_move_targets_gaussian():
     logp = lp(coords.reshape(-1, D), group.repeat_interleave(W)).view(E, W)
     keep = []
     for t in range(6000):
-        coords, logp, _ = EN.stretch_step(coords, logp, lp, EN.draw(E, W, g, "cpu", F64), group=group)
+        coords, logp, _, _ = EN.stretch_step(coords, logp, lp, EN.draw(E, W, g, "cpu", F64), group=group)
         if t >= 1000 and t % 10 == 0:
             keep.append(coords.clone())
     x = torch.stack(keep)  # (S, E, W, D)
@@ -149,3 +149,61 @@ def test_batched_stretch_move_targets_gaussian():
     v = x.var(dim=(0, 2))
     assert (m - mus).abs().max() < 0.15 * sds.max(), m
     assert ((v / sds[:, None] ** 2) - 1).abs().max() < 0.15, v
+
+
+@pytest.mark.parametrize("K", [1, 2, 4])
+def test_mixed_precision_matches_float64_in_tails(K):
+    """float32 Abeles kernel with a float64 transform vs full float64, including saturating
+    coordinates (|z| up to 30, where float32 sigmoid alone gives errors ~100).
+    Bound where it matters (states within 50 log units of the curve's best): < 0.05;
+    everywhere: < 0.5 absolute (measured 3 Dec 2026: <= 0.041 and <= 0.44)."""
+    d = X.simulate_curves(K, 4, seed=70 + K) if K != 4 else X.load_npe_testset(4)
+    p32 = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=torch.float32)
+    p64 = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=F64)
+    g = torch.Generator().manual_seed(K)
+    NS = p32.NS
+    z_near = torch.tensor(d["z_true"], dtype=F64).repeat_interleave(50, 0) + 0.2 * torch.randn(200, NS, generator=g, dtype=F64)
+    z_tail = torch.tensor(d["z_true"], dtype=F64).repeat_interleave(50, 0)
+    j = torch.randint(NS, (200,), generator=g)
+    z_tail[torch.arange(200), j] = (torch.rand(200, generator=g, dtype=F64) * 2 - 1) * 30
+    grp = torch.arange(4).repeat_interleave(50)
+    for z in (z_near, z_tail):
+        z32 = z.float()
+        ok = torch.isfinite(p64.log_reference(z32.double()))
+        l32 = p32.log_likelihood(z32, grp).double()
+        l64 = p64.log_likelihood(z32.double(), grp)
+        err = (l32 - l64).abs()
+        lmax = torch.stack([l64[grp == c].max() for c in range(4)])[grp]
+        near = ok & (l64 > lmax - 50)
+        assert err[ok].max() < 0.5, (K, float(err[ok].max()))
+        if near.any():
+            assert err[near].max() < 0.05, (K, float(err[near].max()))
+        assert torch.equal(torch.isfinite(p32.log_reference(z32)), ok)
+
+
+def test_calibration_null_accounts_for_dependent_draws():
+    """Exact posterior (= prior N(0,1), truths drawn from it). (a) codex's case: 4 independent
+    exact values per curve, each repeated for a whole chain -> the naive uniform-null KS
+    p-value collapses, the ESS-aware one must not. (b) AR(1) chains (phi = 0.99) of a posterior
+    that is too narrow (sd 0.5) must be detected; the same chains at the right width must pass."""
+    import xrr_analyze as XA
+    XA.prior_sd = lambda K, n=0: np.ones(1)
+    rng = np.random.default_rng(1)
+    G = 300
+    z_true = rng.standard_normal((G, 1))
+    x = np.repeat(rng.standard_normal((G, 4))[:, :, None], 1024, 2)  # constant chains
+    r = XA.calibration(x[..., None], z_true, K=1, n_null=1000)
+    assert r["ks_p_naive_min"] < 1e-4 and r["ks_p_min"] > 0.05, r
+    assert abs(r["indicator_ess_median"] - 4) < 0.5
+    rng = np.random.default_rng(0)
+    C, S, phi = 4, 1024, 0.99
+    z_true = rng.standard_normal((G, 1))
+    e = rng.standard_normal((G, C, S))
+    x = np.empty((G, C, S))
+    x[:, :, 0] = e[:, :, 0]
+    for t in range(1, S):
+        x[:, :, t] = phi * x[:, :, t - 1] + np.sqrt(1 - phi ** 2) * e[:, :, t]
+    good = XA.calibration(x[..., None], z_true, K=1, n_null=1000)
+    assert good["ks_p_min"] > 0.01, good["ks_p_min"]
+    bad = XA.calibration(0.5 * x[..., None], z_true, K=1, n_null=1000)
+    assert bad["ks_p_min"] < 0.005, bad["ks_p_min"]

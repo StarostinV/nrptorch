@@ -12,6 +12,15 @@ otherwise), normalized by the acceptance probability c_K (log c_K is a constant
 and does not affect sampling). Exact draws by rejection on the SLD block, the
 same rule as layercount params.sample_unit.
 
+Precision: everything except the Abeles kernel runs in float64 (sigmoid, the
+stick-breaking / roughness transform, contrast check, residuals): in float32,
+sigmoid saturates to exactly 1 for z >~ 17 and the fractional-power stick
+transform turns that into log-likelihood errors of ~100 (codex review, 3 Dec).
+Only the reflectivity kernel runs in the problem dtype (float32 by default):
+measured vs full float64 (benchmarks/test_xrr.py), |d log L| <= 0.041 at states within
+50 log units of the curve's best state and <= 0.44 anywhere (K = 1, 2, 4, incl. |z| <= 30).
+This deviates from the design's float64 likelihood for a 15x speed-up on the RTX 3060.
+
 Likelihood (layercount DESIGN section 2, s known per curve):
     log p(y | u) = -sum_i (ln y_i - ln R(q_i; u))^2 / (2 s^2) - N ln s - (N/2) ln 2 pi
 (the - sum ln y_i term is constant in u and dropped).
@@ -58,10 +67,12 @@ class XRRProblem:
         if not (self.y > 0).all():
             raise ValueError("reflectivities must be positive")
         self.G, self.N = self.y.shape
-        self.log_y = torch.log(self.y)
+        self.log_y = torch.log(torch.as_tensor(np.asarray(y), dtype=torch.float64, device=device))
         rho_lo, rho_hi = P.RHO_RANGE
         self._rho = (rho_lo, rho_hi - rho_lo)
-        self._log_norm = -self.N * torch.log(self.s) - 0.5 * self.N * math.log(2 * math.pi)
+        s64 = torch.as_tensor(np.asarray(s), dtype=torch.float64, device=device)
+        self.s64 = s64
+        self._log_norm = -self.N * torch.log(s64) - 0.5 * self.N * math.log(2 * math.pi)
 
     # ---------------------------------------------------------------- prior
     def _contrast_ok(self, u_rho: torch.Tensor) -> torch.Tensor:
@@ -71,10 +82,12 @@ class XRRProblem:
         return (torch.diff(rho, dim=1).abs() >= P.D_RHO_MIN).all(1)
 
     def log_reference(self, z: torch.Tensor) -> torch.Tensor:
+        z64 = z.double()
         # standard logistic log density, stable: -z - 2 softplus(-z)
-        lp = (-z - 2 * torch.nn.functional.softplus(-z)).sum(-1)
-        u_rho = torch.sigmoid(z[:, self.K:2 * self.K])
-        return torch.where(self._contrast_ok(u_rho), lp, torch.full_like(lp, float("-inf")))
+        lp = (-z64 - 2 * torch.nn.functional.softplus(-z64)).sum(-1)
+        u_rho = torch.sigmoid(z64[:, self.K:2 * self.K])
+        lp = torch.where(self._contrast_ok(u_rho), lp, torch.full_like(lp, float("-inf")))
+        return lp.to(z.dtype)
 
     def sample_reference(self, n: int, *, generator, device, dtype) -> torch.Tensor:
         """Exact draws: uniform cube, SLD block redrawn until the contrast holds
@@ -91,22 +104,32 @@ class XRRProblem:
             bad[idx] = ~self._contrast_ok(fresh)
         else:
             raise RuntimeError("contrast rejection did not terminate")
+        # finite-precision note: u is clamped to [1e-12, 1 - 1e-12] (|z| <= 27.6), and the
+        # contrast is checked in float64 before the cast to dtype; a draw within one float32
+        # ulp of the contrast boundary can flip (not observed in 2e6 draws, codex review).
         u = u.clamp(1e-12, 1 - 1e-12)
         return torch.logit(u).to(dtype)
 
     # ----------------------------------------------------------- likelihood
-    def curves(self, z: torch.Tensor) -> torch.Tensor:
-        """(N_rows, NS) -> model reflectivity (N_rows, N) on the shared grid."""
-        u = torch.sigmoid(z)
+    def curves(self, z: torch.Tensor, kernel_dtype=None) -> torch.Tensor:
+        """(N_rows, NS) -> model reflectivity (N_rows, N) on the shared grid.
+        Transform in float64; Abeles kernel in kernel_dtype (default: the problem dtype)."""
+        kd = kernel_dtype or self.dtype
+        u = torch.sigmoid(z.double())
         full = torch.cat([u, torch.full((u.shape[0], self.DIM - self.NS), 0.5,
                                         dtype=u.dtype, device=u.device)], 1)
-        p = FG.transform_t(full, self.K)
-        return FG.model_t(self.q.to(u.dtype).expand(u.shape[0], -1), p)
+        p = {k: v.to(kd) for k, v in FG.transform_t(full, self.K).items()}
+        return FG.model_t(self.q.to(kd).expand(u.shape[0], -1), p)
+
+    def chi2(self, z: torch.Tensor, group: torch.Tensor, kernel_dtype=None) -> torch.Tensor:
+        """sum_i ((ln y_i - ln R_i) / s)^2 in float64 (layercount's chi2 convention)."""
+        R = self.curves(z, kernel_dtype).double()
+        r = (self.log_y[group] - torch.log(R)) / self.s64[group, None]
+        return (r * r).sum(-1)
 
     def log_likelihood(self, z: torch.Tensor, group: torch.Tensor) -> torch.Tensor:
-        R = self.curves(z)
-        r = (self.log_y.to(z.dtype)[group] - torch.log(R)) / self.s.to(z.dtype)[group, None]
-        return -0.5 * (r * r).sum(-1) + self._log_norm.to(z.dtype)[group]
+        ll = -0.5 * self.chi2(z, group) + self._log_norm.double()[group]
+        return ll.to(z.dtype)
 
     def path(self):
         from nrptorch import GeometricPath

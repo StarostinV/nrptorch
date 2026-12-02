@@ -35,13 +35,15 @@ def stretch_step(coords: Tensor, logp: Tensor, log_prob_fn, rand: dict, a: float
     coords (E,W,D), logp (E,W); log_prob_fn(x (N,D), group (N,) or None) -> (N,).
     rand: labels (E,W) in {0,1} with W/2 of each; zz_u, rint, log_u each (2,E,W/2).
     group: (E,) target index of each ensemble (passed through to log_prob_fn).
-    Returns coords, logp, accepted (E,W) bool.
+    Returns coords, logp, accepted (E,W) bool, n_nonfinite (NaN / +inf proposal densities,
+    rejected; -inf is a legitimate zero-density proposal and is not counted).
     """
     E, W, D = coords.shape
     h = W // 2
     coords = coords.clone()
     logp = logp.clone()
     accepted = torch.zeros(E, W, dtype=torch.bool, device=coords.device)
+    n_bad = torch.zeros((), dtype=torch.int64, device=coords.device)
     for k in (0, 1):
         order = _split_order(rand["labels"], k)
         upd, src = order[:, :h], order[:, h:]
@@ -53,6 +55,9 @@ def stretch_step(coords: Tensor, logp: Tensor, log_prob_fn, rand: dict, a: float
         y = cr - (cr - s) * zz[..., None]
         g_rows = group.repeat_interleave(h) if group is not None else None
         lp_y = log_prob_fn(y.reshape(E * h, D), g_rows).view(E, h)
+        bad = torch.isnan(lp_y) | (lp_y == float("inf"))
+        n_bad = n_bad + bad.sum()
+        lp_y = torch.where(bad, torch.full_like(lp_y, float("-inf")), lp_y)
         lp_x = torch.gather(logp, 1, upd)
         acc = (factors + lp_y - lp_x) > rand["log_u"][k]
         new_s = torch.where(acc[..., None], y, s)
@@ -60,7 +65,7 @@ def stretch_step(coords: Tensor, logp: Tensor, log_prob_fn, rand: dict, a: float
         coords.scatter_(1, upd[..., None].expand(E, h, D), new_s)
         logp.scatter_(1, upd, new_lp)
         accepted.scatter_(1, upd, acc)
-    return coords, logp, accepted
+    return coords, logp, accepted, n_bad
 
 
 def draw(E: int, W: int, generator, device, dtype) -> dict:
