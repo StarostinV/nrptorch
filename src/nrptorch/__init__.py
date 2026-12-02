@@ -1,0 +1,14 @@
+"""PyTorch-native nonreversible parallel tempering."""
+
+from .exchange import deo_kernel, pair_lower_indices, permute_slots, update_round_trips
+from .explorers import RandomWalkMH, rwm_kernel
+from .paths import DiagNormalReference, GeometricPath, ShapeError
+from .sampler import NRPT, NonFiniteError, SampleResult, SweepRandomness, sweep_kernel
+from .state import Diagnostics, NRPTState
+
+__all__ = [
+    "NRPT", "GeometricPath", "RandomWalkMH", "DiagNormalReference", "NRPTState", "Diagnostics",
+    "SampleResult", "SweepRandomness", "ShapeError", "NonFiniteError", "sweep_kernel",
+    "deo_kernel", "pair_lower_indices", "permute_slots", "update_round_trips", "rwm_kernel",
+]
+__version__ = "0.0.1"

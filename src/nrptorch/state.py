@@ -1,0 +1,126 @@
+"""State containers.
+
+Shapes: B independent ladders, K temperature slots, D unconstrained coordinates.
+
+Traveling fields (move with a replica under exchange): ``x``, ``log_q``,
+``score``, ``replica_id``. Slot fields (stay with the temperature slot):
+``betas``, ``step_size``, ``precond_diag``. Diagnostics live in the state so a
+checkpoint of the state is resumable.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, fields, replace
+
+import torch
+from torch import Tensor
+
+
+def accum_dtype(device: torch.device) -> torch.dtype:
+    """Float dtype for statistic accumulators (float64 where supported)."""
+    return torch.float32 if torch.device(device).type == "mps" else torch.float64
+
+
+@dataclass(frozen=True)
+class Diagnostics:
+    n_sweeps: int
+    edge_attempts: Tensor  # (K-1,) int64, summed over ladders
+    edge_accepts: Tensor  # (K-1,) int64, binary accepts
+    edge_accept_prob_sum: Tensor  # (K-1,) float, sum of alpha
+    edge_rejection_sum: Tensor  # (K-1,) float, sum of 1 - alpha = -expm1(log alpha)
+    local_attempts: Tensor  # (K,) int64 (slot 0 is refreshed, never explored)
+    local_accepts: Tensor  # (K,) int64
+    nonfinite_local: Tensor  # () int64: NaN/+inf proposals
+    nonfinite_exchange: Tensor  # () int64: NaN/+inf exchange log ratios
+    trip_state: Tensor  # (B,K) int64, indexed by replica label (not slot)
+    round_trips: Tensor  # (B,) int64, completed reference->target->reference trips
+
+    @staticmethod
+    def zeros(B: int, K: int, device) -> "Diagnostics":
+        i64 = dict(dtype=torch.int64, device=device)
+        f = dict(dtype=accum_dtype(device), device=device)
+        return Diagnostics(
+            n_sweeps=0,
+            edge_attempts=torch.zeros(K - 1, **i64),
+            edge_accepts=torch.zeros(K - 1, **i64),
+            edge_accept_prob_sum=torch.zeros(K - 1, **f),
+            edge_rejection_sum=torch.zeros(K - 1, **f),
+            local_attempts=torch.zeros(K, **i64),
+            local_accepts=torch.zeros(K, **i64),
+            nonfinite_local=torch.zeros((), **i64),
+            nonfinite_exchange=torch.zeros((), **i64),
+            trip_state=torch.zeros(B, K, **i64),
+            round_trips=torch.zeros(B, **i64),
+        )
+
+    def summary(self) -> dict:
+        """Host-side summary (synchronizes; call outside hot loops).
+
+        Round-trip convention: a label's trip starts when it is observed at
+        slot 0 after an exchange, passes through slot K-1, and completes on
+        its next observation at slot 0. Only completed trips are counted.
+        ``round_trip_rate`` = completed trips / (sweeps * ladders), i.e. trips
+        per sweep per ladder summed over the K labels of a ladder.
+        ``predicted_round_trip_rate`` is the idealized-exploration formula
+        1 / (2 + 2 * sum_i r_i / (1 - r_i)) with r_i the mean edge rejection.
+        """
+        att = self.edge_attempts.double().cpu()
+        safe = att.clamp(min=1)
+        r = (self.edge_rejection_sum.double().cpu() / safe)
+        r = torch.where(att > 0, r, torch.full_like(r, float("nan")))
+        latt = self.local_attempts.double().cpu()
+        B = self.round_trips.numel()
+        n = max(self.n_sweeps, 1)
+        out = dict(
+            n_sweeps=self.n_sweeps,
+            edge_attempts=self.edge_attempts.cpu(),
+            edge_accept_rate=(self.edge_accepts.double().cpu() / safe),
+            edge_mean_accept_prob=(self.edge_accept_prob_sum.double().cpu() / safe),
+            edge_rejection=r,
+            barrier_estimate=float(torch.nansum(r)),
+            local_accept_rate=torch.where(
+                latt > 0, self.local_accepts.double().cpu() / latt.clamp(min=1),
+                torch.full_like(latt, float("nan"))),
+            nonfinite_local=int(self.nonfinite_local),
+            nonfinite_exchange=int(self.nonfinite_exchange),
+            round_trips_per_ladder=self.round_trips.cpu(),
+            round_trip_rate=float(self.round_trips.sum()) / (n * B),
+        )
+        if torch.isfinite(r).all():
+            out["predicted_round_trip_rate"] = float(1.0 / (2.0 + 2.0 * (r / (1 - r)).sum()))
+        return out
+
+
+@dataclass(frozen=True)
+class NRPTState:
+    x: Tensor  # (B,K,D)
+    log_q: Tensor  # (B,K)
+    score: Tensor  # (B,K)
+    replica_id: Tensor  # (B,K) int64
+    betas: Tensor  # (K,)
+    step_size: Tensor  # (K,)
+    precond_diag: Tensor  # (K,D) diagonal of the RWM proposal covariance
+    parity: int  # exchange parity of the NEXT sweep (0 or 1)
+    sweep_index: int
+    diagnostics: Diagnostics
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        B, K, D = self.x.shape
+        return B, K, D
+
+    def replace(self, **kw) -> "NRPTState":
+        return replace(self, **kw)
+
+    def to_dict(self) -> dict:
+        d = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "diagnostics"}
+        d["diagnostics"] = {f.name: getattr(self.diagnostics, f.name) for f in fields(Diagnostics)}
+        return d
+
+    @staticmethod
+    def from_dict(d: dict, device=None) -> "NRPTState":
+        def mv(v):
+            return v.to(device) if (device is not None and isinstance(v, Tensor)) else v
+        diag = Diagnostics(**{k: mv(v) for k, v in d["diagnostics"].items()})
+        kw = {k: mv(v) for k, v in d.items() if k != "diagnostics"}
+        return NRPTState(diagnostics=diag, **kw)
