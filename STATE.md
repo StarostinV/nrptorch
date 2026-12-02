@@ -13,12 +13,28 @@ wired via `core.sshCommand`). Nested in llmlib, gitignored there.
 ## Now
 | item | state | next |
 |---|---|---|
-| M0 scalar ref + vectorized exchange | done 2026-12-02 | - |
-| M1 fixed-grid RWM NRPT, CPU/GPU, checkpoint | done 2026-12-02, 67 tests, pushed (a2ab1da) | round-3 fixes not re-reviewed; license undecided; M2 needs go-ahead |
-| codex round 3 (2026-12-02) | 1 BLOCKING fixed (list x0 lost float64 precision via default dtype); restore now detaches checkpoint tensors; step-size test strengthened | - |
-| codex round 2 (2026-12-02) | A/C/D confirmed; 1 BLOCKING fixed (graph via draw_randomness, x0, betas, step); cpu:0 regression fixed; test gaps 3-6 closed | - |
-| codex round 1 (2026-12-02) | 2 BLOCKING fixed (unchecked reference refresh; autograd graph across sweeps), non-blocking 3-8 fixed, 9 partly (full-covariance + 4th-moment invariance, log_target Gaussian route, quantiles) | log: reviews/ (untracked) |
-| M2 schedule adaptation, step tuning | not started | needs go-ahead |
+| M0-M1 sampler | done, codex x3 | - |
+| M2 adaptation + ESS/R-hat | done 2026-12-02 (e5f8c28..a45c386), codex x3 (last round clean) | - |
+| Benchmark campaign | done 2026-12-02 19:15-20:32, commit a45c386, RTX 3060, fp32; results/ (local, git-excluded): main.jsonl 117, allocation.jsonl 54, throughput.jsonl 66; 0 errors | summary below |
+| XRR (layercount) benchmark | design drafted docs/XRR_BENCHMARK_DESIGN.md | user green light |
+
+## Benchmark headline (main suite: K=32 temps, B=16 ladders, 4096 warmup + 8192 sweeps, 3 seeds; medians)
+Estimators: run.py docstring. ESS = min-over-coords rank-normalized bulk ESS of cold draws; w_err = |P_hat(minority mode) - P|.
+- Unimodal Gaussians: untempered RWM with B*K = 512 chains wins ESS/s by 20-40x (NRPT spends 31/32 of
+  evaluations off-target). Correlated Gaussian: RWM R-hat 2.0 (not converged at this budget) vs NRPT 1.02.
+- Separated mixtures (D=2, 10): NRPT w_err 0.000-0.009, RPT 0.002-0.023, RWM 0.16-0.30 (trapped; with
+  missed-mode init RWM reports ESS 128k and R-hat 1.004 while w_err = 0.30 -> ESS/R-hat alone mislead).
+  NRPT vs RPT ESS/s: 6.2x (D=2), 2.9x (D=10); round-trip rate 0.128 vs 0.012 (D=2).
+- Double well: all methods correct; NRPT ESS/s 4x RPT, ~0.8x RWM.
+- Entropic mixture (narrow vs wide mode) and Neal funnel: ALL methods fail (w_err 0.39-0.50; funnel mean_err
+  ~0.7): RWM local moves cannot handle these geometries; tempering does not fix the narrow mode.
+- Cost: NRPT 2.0 ms/sweep vs RWM 0.67 ms at B*K=512 (eager launch overhead; M3 compile target).
+- Throughput (RTX 3060): sweep time flat ~1.7-2.0 ms up to B*K=16384 on a cheap 16-D target (9.5e6 evals/s);
+  MLP density (3.2M params) saturates ~1e6 evals/s at B*K ~ 4096. CPU wins at B*K <= 128 for cheap targets.
+- Allocation (one seed, screen): ESS/s rises monotonically in both K (8..256) and B (4..64) on mix_sep_10,
+  gauss_iso_16, funnel_10, because sweep cost is flat until the GPU saturates; round-trip rate saturates near
+  K=128 (mix_sep_10: 0.031-0.033). The CPU heuristic K-1 ~ 2*Lambda (~11 for mix_sep_10) is far from the GPU
+  optimum. Needs replication (3 seeds) before quoting.
 
 ## Known gaps (from review round 1, accepted for M1)
 - Scalar oracle reuses path.components; float32 statistical accuracy untested;
