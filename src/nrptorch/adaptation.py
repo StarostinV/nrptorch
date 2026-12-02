@@ -136,71 +136,90 @@ class _RoundStats:
 
 
 def adaptive_warmup(sampler, state: NRPTState, n_sweeps: int, cfg: AdaptationConfig):
-    """Run adaptive warmup; returns (state with frozen params and reset diagnostics, info)."""
+    """Run adaptive warmup; returns (state with frozen params and reset diagnostics, info).
+
+    With slot-parameter groups (state.betas of shape (G,K)) every group is adapted
+    from its own B/G ladders only; ungrouped state is handled as G = 1.
+    """
     B, K, D = state.shape
+    G = state.n_groups
+    Bg = B // G
+    grouped = state.grouped
     dev = state.x.device
     fd = accum_dtype(dev)
+
+    def to_g(t):  # slot parameter -> leading group axis
+        return t if grouped else t.unsqueeze(0)
+
+    def from_g(t):
+        return t if grouped else t[0]
+
     history = []
     lens = cfg.round_lengths(n_sweeps)
     for r, n_round in enumerate(lens):
         last = r == len(lens) - 1
         n_discard = int(cfg.discard_frac * n_round)
-        st = _RoundStats(torch.zeros(K - 1, dtype=fd, device=dev),
-                         torch.zeros(K - 1, dtype=torch.int64, device=dev),
-                         torch.zeros(K, D, dtype=fd, device=dev),
-                         torch.zeros(K, D, dtype=fd, device=dev))
+        st = _RoundStats(torch.zeros(G, K - 1, dtype=fd, device=dev),
+                         torch.zeros(G, K - 1, dtype=torch.int64, device=dev),
+                         torch.zeros(G, K, D, dtype=fd, device=dev),
+                         torch.zeros(G, K, D, dtype=fd, device=dev))
         round_start = state.diagnostics
-        log_step = state.step_size.log()
+        log_step = to_g(state.step_size).log()  # (G,K)
         for t in range(n_round):
             before = state.diagnostics
             state = sampler.sweep(state)
             after = state.diagnostics
             if cfg.adapt_step_size and sampler.L > 0:
-                acc = (after.local_accepts - before.local_accepts)[1:].to(state.x.dtype) / (B * sampler.L)
+                acc = ((after.group_local_accepts - before.group_local_accepts)[:, 1:].to(state.x.dtype)
+                       / (Bg * sampler.L))  # (G,K-1)
                 gamma = cfg.rm_scale / (t + 1) ** cfg.rm_kappa
-                log_step = torch.cat([log_step[:1], log_step[1:] + gamma * (acc - cfg.target_accept)])
+                log_step = torch.cat([log_step[:, :1], log_step[:, 1:] + gamma * (acc - cfg.target_accept)], 1)
                 log_step = log_step.clamp(math.log(cfg.min_step), math.log(cfg.max_step))
-                state = replace(state, step_size=log_step.exp())
+                state = replace(state, step_size=from_g(log_step.exp()))
             if t >= n_discard:
-                st.rej_sum += after.edge_rejection_sum - before.edge_rejection_sum
-                st.attempts += after.edge_attempts - before.edge_attempts
-                xs = state.x.to(fd)
-                st.x_sum += xs.sum(0)
-                st.x_sq += (xs * xs).sum(0)
-                st.n += B
+                st.rej_sum += after.group_edge_rejection_sum - before.group_edge_rejection_sum
+                st.attempts += after.group_edge_attempts - before.group_edge_attempts
+                xs = state.x.to(fd).view(G, Bg, K, D)
+                st.x_sum += xs.sum(1)
+                st.x_sq += (xs * xs).sum(1)
+                st.n += Bg
         # ---- end of round: host-side decisions (one sync per round)
-        rej = (st.rej_sum / st.attempts.clamp(min=1)).double().cpu()
+        rej = (st.rej_sum / st.attempts.clamp(min=1)).double().cpu()  # (G,K-1)
         rej = torch.where(st.attempts.cpu() > 0, rej, torch.full_like(rej, float("nan")))
+        barrier = torch.nansum(rej, 1)  # (G,)
         rec = dict(round=r, n_sweeps=n_round, betas=state.betas.double().cpu().clone(),
-                   edge_rejection=rej, barrier=float(torch.nansum(rej)),
+                   edge_rejection=from_g(rej), barrier=float(barrier.mean()),
                    step_size=state.step_size.double().cpu().clone(),
                    local_accept_rate=_round_local_accept(round_start, state.diagnostics),
                    round_trip_rate=float((state.diagnostics.round_trips - round_start.round_trips).sum())
                    / (n_round * B))
+        if grouped:
+            rec["group_barrier"] = barrier
         if not last:
             if cfg.adapt_schedule:
-                new = schedule_from_barrier(state.betas, rej, cfg.barrier_floor,
-                                            cfg.min_spacing, cfg.damping)
+                old = to_g(state.betas)
+                new = torch.stack([schedule_from_barrier(old[g], rej[g], cfg.barrier_floor,
+                                                         cfg.min_spacing, cfg.damping) for g in range(G)])
                 new_t = new.to(device=dev, dtype=state.betas.dtype)
                 # spacing survives the cast up to rounding (half of min_spacing)
-                if (not (new_t.diff() >= 0.5 * cfg.min_spacing).all() or new_t[0] != 0
-                        or new_t[-1] != 1):
+                if (not (new_t.diff(dim=1) >= 0.5 * cfg.min_spacing).all() or (new_t[:, 0] != 0).any()
+                        or (new_t[:, -1] != 1).any()):
                     raise ScheduleError(f"adapted ladder violates min_spacing in {new_t.dtype}")
-                state = replace(state, betas=new_t)
-                sampler.betas = new_t
+                state = replace(state, betas=from_g(new_t))
+                sampler.betas = state.betas
             if cfg.adapt_precond and st.n > 1:
                 mean = st.x_sum / st.n
                 var = (st.x_sq / st.n - mean * mean).clamp(min=0) * st.n / (st.n - 1)
                 w = st.n / (st.n + cfg.precond_prior_n)
-                pre = (w * var + (1 - w) * cfg.precond_floor).clamp(min=cfg.precond_floor)
-                pre = torch.cat([state.precond_diag[:1], pre[1:].to(state.x.dtype)])
+                pre = (w * var + (1 - w) * cfg.precond_floor).clamp(min=cfg.precond_floor)  # (G,K,D)
+                pre = torch.cat([to_g(state.precond_diag)[:, :1], pre[:, 1:].to(state.x.dtype)], 1)
                 step = torch.full_like(state.step_size, 2.38 / math.sqrt(D))
-                state = replace(state, precond_diag=pre, step_size=step)
+                state = replace(state, precond_diag=from_g(pre), step_size=step)
         rec["new_betas"] = state.betas.double().cpu().clone()
         history.append(rec)
     sampler._check_nonfinite(state)
     final = state.diagnostics.summary(sampler.exchange)
-    state = replace(state, diagnostics=Diagnostics.zeros(B, K, dev))
+    state = replace(state, diagnostics=Diagnostics.zeros(B, K, dev, G))
     return state, dict(rounds=history, final_round=history[-1] if history else None, cumulative=final)
 
 

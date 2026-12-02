@@ -50,6 +50,11 @@ class GeometricPath:
 
     ``sample_reference(n, *, generator, device, dtype)`` must return exact
     independent draws of shape (n, D) using the supplied ``torch.Generator``.
+
+    ``grouped=True``: the target depends on a slot-parameter group (e.g. one
+    dataset per group), and ``log_likelihood`` / ``log_target`` are called as
+    ``f(x, group)`` with ``group`` an (N,) int64 tensor giving each row's group.
+    The reference is shared by all groups and is called as ``log_reference(x)``.
     """
 
     def __init__(
@@ -58,9 +63,11 @@ class GeometricPath:
         sample_reference: Sampler,
         log_likelihood: Optional[LogDensity] = None,
         log_target: Optional[LogDensity] = None,
+        grouped: bool = False,
     ):
         if (log_likelihood is None) == (log_target is None):
             raise ValueError("pass exactly one of log_likelihood or log_target")
+        self.grouped = grouped
         self._log_reference = log_reference
         self._sample_reference = sample_reference
         self._log_likelihood = log_likelihood
@@ -78,15 +85,23 @@ class GeometricPath:
                              f"expected {dtype}/{device}")
         return x
 
-    def components(self, x: Tensor) -> tuple[Tensor, Tensor]:
-        """(N, D) -> (log_q, score), each (N,). score = -inf where log_q = -inf."""
+    def components(self, x: Tensor, group: Optional[Tensor] = None) -> tuple[Tensor, Tensor]:
+        """(N, D) -> (log_q, score), each (N,). score = -inf where log_q = -inf.
+
+        ``group`` (N,) int64 is required iff the path is grouped."""
         if x.dim() != 2:
             raise ShapeError(f"components expects (N, D), got {tuple(x.shape)}")
+        if self.grouped:
+            if group is None or group.shape != x.shape[:1]:
+                raise ShapeError("grouped path needs a (N,) group index per row")
+            args = (x, group)
+        else:
+            args = (x,)
         log_q = _check_density_output("log_reference", self._log_reference(x), x)
         if self._log_likelihood is not None:
-            score = _check_density_output("log_likelihood", self._log_likelihood(x), x)
+            score = _check_density_output("log_likelihood", self._log_likelihood(*args), x)
         else:
-            log_p = _check_density_output("log_target", self._log_target(x), x)
+            log_p = _check_density_output("log_target", self._log_target(*args), x)
             score = log_p - log_q
         neg_inf = torch.full_like(score, float("-inf"))
         score = torch.where(log_q == float("-inf"), neg_inf, score)

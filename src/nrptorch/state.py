@@ -11,6 +11,7 @@ checkpoint of the state is resumable.
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
+from typing import Optional
 
 import torch
 from torch import Tensor
@@ -35,9 +36,14 @@ class Diagnostics:
     nonfinite_reference: Tensor  # () int64: refresh draws with nonfinite log_q or NaN/+inf score
     trip_state: Tensor  # (B,K) int64, indexed by replica label (not slot)
     round_trips: Tensor  # (B,) int64, completed reference->target->reference trips
+    # per-group statistics (G = number of slot-parameter groups; G = 1 when ungrouped)
+    group_edge_attempts: Tensor  # (G,K-1) int64
+    group_edge_rejection_sum: Tensor  # (G,K-1) float
+    group_local_attempts: Tensor  # (G,K) int64
+    group_local_accepts: Tensor  # (G,K) int64
 
     @staticmethod
-    def zeros(B: int, K: int, device) -> "Diagnostics":
+    def zeros(B: int, K: int, device, G: int = 1) -> "Diagnostics":
         i64 = dict(dtype=torch.int64, device=device)
         f = dict(dtype=accum_dtype(device), device=device)
         return Diagnostics(
@@ -53,6 +59,10 @@ class Diagnostics:
             nonfinite_reference=torch.zeros((), **i64),
             trip_state=torch.zeros(B, K, **i64),
             round_trips=torch.zeros(B, **i64),
+            group_edge_attempts=torch.zeros(G, K - 1, **i64),
+            group_edge_rejection_sum=torch.zeros(G, K - 1, **f),
+            group_local_attempts=torch.zeros(G, K, **i64),
+            group_local_accepts=torch.zeros(G, K, **i64),
         )
 
     def summary(self, exchange: str = "deo") -> dict:
@@ -92,6 +102,15 @@ class Diagnostics:
         )
         if exchange == "deo" and torch.isfinite(r).all():
             out["predicted_round_trip_rate"] = float(1.0 / (2.0 + 2.0 * (r / (1 - r)).sum()))
+        G = self.group_edge_attempts.shape[0]
+        if G > 1:
+            ga = self.group_edge_attempts.double().cpu()
+            gr = self.group_edge_rejection_sum.double().cpu() / ga.clamp(min=1)
+            gr = torch.where(ga > 0, gr, torch.full_like(gr, float("nan")))
+            out["group_edge_rejection"] = gr  # (G, K-1)
+            out["group_barrier_estimate"] = torch.nansum(gr, 1)  # (G,)
+            Bg = B // G
+            out["group_round_trip_rate"] = self.round_trips.cpu().view(G, Bg).sum(1).double() / (n * Bg)
         return out
 
 
@@ -101,9 +120,9 @@ class NRPTState:
     log_q: Tensor  # (B,K)
     score: Tensor  # (B,K)
     replica_id: Tensor  # (B,K) int64
-    betas: Tensor  # (K,)
-    step_size: Tensor  # (K,)
-    precond_diag: Tensor  # (K,D) diagonal of the RWM proposal covariance
+    betas: Tensor  # (K,), or (G,K) with G slot-parameter groups (ladder b in group b // (B/G))
+    step_size: Tensor  # (K,) or (G,K)
+    precond_diag: Tensor  # (K,D) or (G,K,D): diagonal of the RWM proposal covariance
     parity: int  # exchange parity of the NEXT sweep (0 or 1)
     sweep_index: int
     diagnostics: Diagnostics
@@ -112,6 +131,14 @@ class NRPTState:
     def shape(self) -> tuple[int, int, int]:
         B, K, D = self.x.shape
         return B, K, D
+
+    @property
+    def n_groups(self) -> int:
+        return self.betas.shape[0] if self.betas.dim() == 2 else 1
+
+    @property
+    def grouped(self) -> bool:
+        return self.betas.dim() == 2
 
     def replace(self, **kw) -> "NRPTState":
         return replace(self, **kw)
@@ -131,3 +158,22 @@ class NRPTState:
         diag = Diagnostics(**{k: mv(v) for k, v in d["diagnostics"].items()})
         kw = {k: mv(v) for k, v in d.items() if k != "diagnostics"}
         return NRPTState(diagnostics=diag, **kw)
+
+
+def ladder_params(state: "NRPTState"):
+    """(B,K) betas, (B,K) step sizes, (B,K,D) preconditioners for every ladder."""
+    B, K, D = state.shape
+    if not state.grouped:
+        return (state.betas.expand(B, K), state.step_size.expand(B, K),
+                state.precond_diag.expand(B, K, D))
+    G = state.n_groups
+    r = B // G
+    return (state.betas.repeat_interleave(r, 0), state.step_size.repeat_interleave(r, 0),
+            state.precond_diag.repeat_interleave(r, 0))
+
+
+def group_index(B: int, G: int, device) -> Optional[Tensor]:
+    """(B,) group of each ladder, or None when ungrouped (G = 1)."""
+    if G == 1:
+        return None
+    return torch.arange(B, device=device) // (B // G)

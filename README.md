@@ -43,6 +43,15 @@ torch.save(sampler.checkpoint(result.state), "ckpt.pt")
 * Round-trip count: per label, reference visit -> target visit -> reference
   visit, observed after each exchange; only completed trips count.
 
+## Groups (many independent problems in one run)
+
+`NRPT(..., n_ladders=B, n_groups=G)` with `GeometricPath(..., grouped=True)`:
+ladders form G contiguous groups of B/G; the density is called as
+`f(x, group)` with an (N,) group index per row (e.g. one dataset per group),
+and each group keeps its own betas (G,K), step sizes (G,K) and diagonal
+preconditioner (G,K,D), adapted only from its own ladders. Ladders never
+interact; G = 1 is the ungrouped sampler (bit-identical).
+
 ## Tests
 
 ```

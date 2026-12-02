@@ -23,13 +23,27 @@ def scalar_sweep(path, state, rand):
     lq = state.log_q.clone()
     sc = state.score.clone()
     rid = state.replica_id.clone()
-    betas = [float(b) for b in state.betas]
-    step = [float(s) for s in state.step_size]
-    pre = state.precond_diag
+    G = state.betas.shape[0] if state.betas.dim() == 2 else 1
+
+    def grp(b):  # group of ladder b (contiguous blocks of B/G ladders)
+        return b // (B // G)
+
+    def beta_(b, k):
+        return float(state.betas[grp(b), k] if G > 1 else state.betas[k])
+
+    def step_(b, k):
+        return float(state.step_size[grp(b), k] if G > 1 else state.step_size[k])
+
+    def pre_(b, k):
+        return state.precond_diag[grp(b), k] if G > 1 else state.precond_diag[k]
+
+    def comps(xrow, b):
+        g = torch.tensor([grp(b)]) if getattr(path, "grouped", False) else None
+        return path.components(xrow, g)
     # reference refresh
     for b in range(B):
         xb = rand.x_ref[b:b + 1]
-        q, s = path.components(xb)
+        q, s = comps(xb, b)
         x[b, 0] = xb[0]
         lq[b, 0] = q[0]
         sc[b, 0] = s[0]
@@ -38,10 +52,10 @@ def scalar_sweep(path, state, rand):
         for b in range(B):
             for k in range(1, K):
                 row = b * (K - 1) + (k - 1)
-                y = x[b, k] + step[k] * pre[k].sqrt() * z[row]
-                qy, sy = path.components(y[None])
-                ell_x = tempered(float(lq[b, k]), float(sc[b, k]), betas[k])
-                ell_y = tempered(float(qy[0]), float(sy[0]), betas[k])
+                y = x[b, k] + step_(b, k) * pre_(b, k).sqrt() * z[row]
+                qy, sy = comps(y[None], b)
+                ell_x = tempered(float(lq[b, k]), float(sc[b, k]), beta_(b, k))
+                ell_y = tempered(float(qy[0]), float(sy[0]), beta_(b, k))
                 if math.isnan(ell_y) or ell_y == math.inf:
                     continue
                 if float(log_u[row]) < min(0.0, ell_y - ell_x):
@@ -56,7 +70,7 @@ def scalar_sweep(path, state, rand):
         for p, i in enumerate(lows):
             u_col = i if per_ladder else p
             j = i + 1
-            a = (betas[j] - betas[i]) * (float(sc[b, i]) - float(sc[b, j]))
+            a = (beta_(b, j) - beta_(b, i)) * (float(sc[b, i]) - float(sc[b, j]))
             if math.isnan(a) or a == math.inf:
                 continue
             if float(rand.log_u_exchange[b, u_col]) < min(0.0, a):

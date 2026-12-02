@@ -23,7 +23,7 @@ from torch import Tensor
 from .exchange import (deo_kernel, masked_exchange_kernel, pair_lower_indices, permute_slots,
                        update_round_trips)
 from .paths import GeometricPath, ShapeError
-from .state import Diagnostics, NRPTState
+from .state import Diagnostics, NRPTState, group_index, ladder_params
 
 
 class NonFiniteError(RuntimeError):
@@ -88,51 +88,60 @@ def sweep_kernel(path: GeometricPath, explorer, state: NRPTState, rand: SweepRan
     baseline) the state's parity field is returned unchanged.
     """
     B, K, D = state.shape
+    G = state.n_groups
     dg = state.diagnostics
+    gidx = group_index(B, G, state.x.device)  # (B,) or None
+    betas_l, step_l, pre_l = ladder_params(state)  # (B,K), (B,K), (B,K,D)
     # 1. exact reference refresh at slot 0 (label stays at its slot). An exact
     # draw must have finite log_q; its score may be finite or -inf (target
     # zero). Anything else is a broken density: count it, and poison the
     # cached score with NaN so the exchange rejects (and counts) any swap of
     # it out of slot 0; the next refresh replaces it. The draw itself is never
     # conditioned on, which would bias the refresh.
-    lq_r, s_r = path.components(rand.x_ref)
+    lq_r, s_r = path.components(rand.x_ref, gidx)
     bad_ref = ~torch.isfinite(lq_r) | torch.isnan(s_r) | (s_r == float("inf"))
     s_r = torch.where(bad_ref, torch.full_like(s_r, float("nan")), s_r)
     # 2. local exploration at slots 1..K-1, flattened to (B*(K-1), D)
     xs = state.x[:, 1:].reshape(-1, D)
     lq = state.log_q[:, 1:].reshape(-1)
     sc = state.score[:, 1:].reshape(-1)
-    beta = state.betas[1:].to(state.x.dtype).expand(B, K - 1).reshape(-1)
-    step = state.step_size[1:].expand(B, K - 1).reshape(-1)
-    pre = state.precond_diag[1:].expand(B, K - 1, D).reshape(-1, D)
-    n_acc = torch.zeros(K - 1, dtype=torch.int64, device=state.x.device)
+    beta = betas_l[:, 1:].to(state.x.dtype).reshape(-1)
+    step = step_l[:, 1:].reshape(-1)
+    pre = pre_l[:, 1:].reshape(-1, D)
+    g_rows = gidx.repeat_interleave(K - 1) if gidx is not None else None
+    n_acc = torch.zeros(G, K - 1, dtype=torch.int64, device=state.x.device)
     n_bad = torch.zeros((), dtype=torch.int64, device=state.x.device)
     for r in rand.local:
-        xs, lq, sc, acc, bad = explorer.kernel(path, xs, lq, sc, beta, step, pre, r)
-        n_acc = n_acc + acc.view(B, K - 1).sum(0)
+        xs, lq, sc, acc, bad = explorer.kernel(path, xs, lq, sc, beta, step, pre, r, g_rows)
+        n_acc = n_acc + acc.view(G, B // G, K - 1).sum(1)
         n_bad = n_bad + bad.sum()
     L = len(rand.local)
     x = torch.cat([rand.x_ref[:, None], xs.view(B, K - 1, D)], 1)
     log_q = torch.cat([lq_r[:, None], lq.view(B, K - 1)], 1)
     score = torch.cat([s_r[:, None], sc.view(B, K - 1)], 1)
-    # 3. exchange
+    # 3. exchange (shared betas when ungrouped, per-ladder betas when grouped)
     fd = dg.edge_accept_prob_sum.dtype
+    xbetas = betas_l if state.grouped else state.betas
     if isinstance(rand.parity, Tensor):
         perm, accept, log_alpha, bad_x, active = masked_exchange_kernel(
-            state.betas, score, rand.log_u_exchange, rand.parity)
+            xbetas, score, rand.log_u_exchange, rand.parity)
         lo = torch.arange(K - 1, device=x.device, dtype=torch.int64)
-        n_att = active.sum(0)
+        att = active.to(torch.int64)  # (B,K-1)
         next_parity = state.parity
     else:
         lo = pairs[rand.parity] if pairs is not None else pair_lower_indices(K, rand.parity, x.device)
-        perm, accept, log_alpha, bad_x = deo_kernel(state.betas, score, rand.log_u_exchange, lo)
-        n_att = torch.full_like(lo, B)
+        perm, accept, log_alpha, bad_x = deo_kernel(xbetas, score, rand.log_u_exchange, lo)
+        att = torch.ones_like(accept, dtype=torch.int64)  # (B,P)
         active = None
         next_parity = 1 - rand.parity
     alpha = torch.exp(log_alpha.to(fd))
     rej = -torch.expm1(log_alpha.to(fd))
     if active is not None:
         rej = rej * active
+    n_att = att.sum(0)
+    P = lo.numel()
+    g_att = att.view(G, B // G, P).sum(1)
+    g_rej = rej.view(G, B // G, P).sum(1)
     x = permute_slots(x, perm)
     log_q = permute_slots(log_q, perm)
     score = permute_slots(score, perm)
@@ -148,19 +157,33 @@ def sweep_kernel(path: GeometricPath, explorer, state: NRPTState, rand: SweepRan
         edge_rejection_sum=dg.edge_rejection_sum.index_add(0, lo, rej.sum(0)),
         local_attempts=dg.local_attempts + torch.cat(
             [zero_local, torch.full((K - 1,), B * L, dtype=torch.int64, device=x.device)]),
-        local_accepts=dg.local_accepts + torch.cat([zero_local, n_acc]),
+        local_accepts=dg.local_accepts + torch.cat([zero_local, n_acc.sum(0)]),
         nonfinite_local=dg.nonfinite_local + n_bad,
         nonfinite_exchange=dg.nonfinite_exchange + bad_x.sum(),
         nonfinite_reference=dg.nonfinite_reference + bad_ref.sum(),
         trip_state=trip_state,
         round_trips=round_trips,
+        group_edge_attempts=dg.group_edge_attempts.index_add(1, lo, g_att),
+        group_edge_rejection_sum=dg.group_edge_rejection_sum.index_add(1, lo, g_rej),
+        group_local_attempts=dg.group_local_attempts + torch.cat(
+            [torch.zeros(G, 1, dtype=torch.int64, device=x.device),
+             torch.full((G, K - 1), (B // G) * L, dtype=torch.int64, device=x.device)], 1),
+        group_local_accepts=dg.group_local_accepts + torch.cat(
+            [torch.zeros(G, 1, dtype=torch.int64, device=x.device), n_acc], 1),
     )
     return replace(state, x=x, log_q=log_q, score=score, replica_id=rid,
                    parity=next_parity, sweep_index=state.sweep_index + 1, diagnostics=dg)
 
 
 class NRPT:
-    """Nonreversible parallel tempering with B independent ladders of K slots."""
+    """Nonreversible parallel tempering with B independent ladders of K slots.
+
+    ``n_groups = G > 1`` splits the ladders into G contiguous groups of B/G
+    ladders (ladder b in group b // (B/G)). Each group has its own slot
+    parameters (betas (G,K), step sizes (G,K), preconditioner (G,K,D)) and,
+    with a grouped path, its own target (e.g. one dataset per group); warmup
+    adapts each group from its own ladders only. Ladders never interact.
+    """
 
     def __init__(
         self,
@@ -175,6 +198,7 @@ class NRPT:
         device="cpu",
         dtype: torch.dtype = torch.float32,
         seed: int = 0,
+        n_groups: int = 1,
     ):
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
@@ -199,10 +223,18 @@ class NRPT:
             raise ValueError("nonfinite must be 'count' or 'raise'")
         if n_ladders < 1 or n_local_steps < 0:
             raise ValueError("need n_ladders >= 1 and n_local_steps >= 0")
+        if n_groups < 1 or n_ladders % n_groups:
+            raise ValueError("n_groups must divide n_ladders")
+        if (n_groups > 1) != bool(getattr(path, "grouped", False)) and n_groups > 1:
+            raise ValueError("n_groups > 1 needs a grouped path (GeometricPath(..., grouped=True))")
+        if getattr(path, "grouped", False) and n_groups == 1:
+            raise ValueError("a grouped path needs n_groups > 1")
         self.path = path
         self.explorer = explorer
-        self.betas = betas.to(device=self.device, dtype=dtype)
+        self.G = n_groups
         self.K = betas.numel()
+        b = betas.to(device=self.device, dtype=dtype)
+        self.betas = b if n_groups == 1 else b.expand(n_groups, self.K).clone()
         self.B = n_ladders
         self.L = n_local_steps
         self.exchange = exchange
@@ -220,8 +252,9 @@ class NRPT:
         Reference-drawn slots whose tempered density is not finite are redrawn,
         at most ``max_retries`` times; explicit x0 must already be valid.
         """
-        B, K = self.B, self.K
+        B, K, G = self.B, self.K, self.G
         g = self.rng["init"]
+        gidx = group_index(B, G, self.device)
         if x0 is None:
             x = self.path.sample_reference(B * K, generator=g, device=self.device, dtype=self.dtype)
             D = x.shape[1]
@@ -232,10 +265,12 @@ class NRPT:
             if x.dim() != 3 or x.shape[:2] != (B, K):
                 raise ShapeError(f"x0 must have shape ({B}, {K}, D), got {tuple(x.shape)}")
             D = x.shape[2]
-        lq, sc = self.path.components(x.reshape(-1, D))
+        rows_g = gidx.repeat_interleave(K) if gidx is not None else None
+        lq, sc = self.path.components(x.reshape(-1, D), rows_g)
         lq, sc = lq.view(B, K), sc.view(B, K)
+        betas_l = self.betas if G == 1 else self.betas.repeat_interleave(B // G, 0)
         for attempt in range(max_retries + 1):
-            ell = GeometricPath.tempered(lq, sc, self.betas)
+            ell = GeometricPath.tempered(lq, sc, betas_l)
             bad = ~torch.isfinite(ell)
             if not bad.any():
                 break
@@ -245,15 +280,20 @@ class NRPT:
                     f"density (slots {sorted(set(bad.nonzero()[:, 1].tolist()))})")
             n_bad = int(bad.sum())
             xn = self.path.sample_reference(n_bad, generator=g, device=self.device, dtype=self.dtype)
-            lqn, scn = self.path.components(xn)
+            gn = gidx[bad.nonzero()[:, 0]] if gidx is not None else None
+            lqn, scn = self.path.components(xn, gn)
             x = x.clone(); lq = lq.clone(); sc = sc.clone()
             x[bad], lq[bad], sc[bad] = xn, lqn, scn
         rid = torch.arange(K, device=self.device).expand(B, K).clone()
         step = self.explorer.initial_step_size(K, self.device, self.dtype).detach()
+        pre = torch.ones(K, D, device=self.device, dtype=self.dtype)
+        if G > 1:
+            step = step.expand(G, K).clone()
+            pre = pre.expand(G, K, D).clone()
         return NRPTState(
             x=x, log_q=lq, score=sc, replica_id=rid, betas=self.betas, step_size=step,
-            precond_diag=torch.ones(K, D, device=self.device, dtype=self.dtype),
-            parity=0, sweep_index=0, diagnostics=Diagnostics.zeros(B, K, self.device))
+            precond_diag=pre, parity=0, sweep_index=0,
+            diagnostics=Diagnostics.zeros(B, K, self.device, G))
 
     # ----------------------------------------------------------------- sweeps
     @torch.no_grad()
@@ -310,7 +350,7 @@ class NRPT:
         self._check_nonfinite(state)
         info = _diff_diagnostics(state.diagnostics, before).summary(self.exchange)
         B, K, _ = state.shape
-        return replace(state, diagnostics=Diagnostics.zeros(B, K, self.device)), info
+        return replace(state, diagnostics=Diagnostics.zeros(B, K, self.device, self.G)), info
 
     def sample(self, state: NRPTState, n_sweeps: int, thin: int = 1,
                store_device=None) -> SampleResult:
@@ -341,23 +381,23 @@ class NRPT:
 
     def reset_diagnostics(self, state: NRPTState) -> NRPTState:
         B, K, _ = state.shape
-        return replace(state, diagnostics=Diagnostics.zeros(B, K, self.device))
+        return replace(state, diagnostics=Diagnostics.zeros(B, K, self.device, self.G))
 
     # ------------------------------------------------------------ checkpoint
     def config(self) -> dict:
-        return dict(K=self.K, B=self.B, L=self.L, exchange=self.exchange, seed=self.seed,
+        return dict(K=self.K, B=self.B, G=self.G, L=self.L, exchange=self.exchange, seed=self.seed,
                     dtype=str(self.dtype), explorer=getattr(self.explorer, "name", None),
                     betas=self.betas.cpu())
 
     def checkpoint(self, state: NRPTState) -> dict:
-        return dict(version=3, config=self.config(), state=state.to_dict(),
+        return dict(version=4, config=self.config(), state=state.to_dict(),
                     rng=self.rng.get_state())
 
     def restore(self, ckpt: dict) -> NRPTState:
-        if ckpt.get("version") != 3:
+        if ckpt.get("version") != 4:
             raise ValueError(f"unsupported checkpoint version {ckpt.get('version')!r}")
         cfg, mine = ckpt["config"], self.config()
-        for k in ("K", "B", "L", "exchange", "dtype", "explorer"):
+        for k in ("K", "B", "G", "L", "exchange", "dtype", "explorer"):
             if cfg[k] != mine[k]:
                 raise ValueError(f"checkpoint {k}={cfg[k]!r} incompatible with sampler {mine[k]!r}")
         self.rng.set_state(ckpt["rng"])
@@ -381,4 +421,8 @@ def _diff_diagnostics(after: Diagnostics, before: Diagnostics) -> Diagnostics:
         nonfinite_reference=after.nonfinite_reference - before.nonfinite_reference,
         trip_state=after.trip_state,
         round_trips=after.round_trips - before.round_trips,
+        group_edge_attempts=after.group_edge_attempts - before.group_edge_attempts,
+        group_edge_rejection_sum=after.group_edge_rejection_sum - before.group_edge_rejection_sum,
+        group_local_attempts=after.group_local_attempts - before.group_local_attempts,
+        group_local_accepts=after.group_local_accepts - before.group_local_accepts,
     )

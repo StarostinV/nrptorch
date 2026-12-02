@@ -16,7 +16,7 @@ from .paths import GeometricPath
 
 
 def rwm_kernel(path: GeometricPath, x: Tensor, log_q: Tensor, score: Tensor, beta: Tensor,
-               step: Tensor, precond_diag: Tensor, z: Tensor, log_u: Tensor):
+               step: Tensor, precond_diag: Tensor, z: Tensor, log_u: Tensor, group=None):
     """Symmetric Gaussian random-walk Metropolis step.
 
     x (N,D), log_q/score/beta/step/log_u (N,), precond_diag/z (N,D).
@@ -32,7 +32,7 @@ def rwm_kernel(path: GeometricPath, x: Tensor, log_q: Tensor, score: Tensor, bet
         if t.shape != shp:
             raise ValueError(f"rwm_kernel: {name} has shape {tuple(t.shape)}, expected {shp}")
     y = x + step[:, None] * precond_diag.sqrt() * z
-    lq_y, s_y = path.components(y)
+    lq_y, s_y = path.components(y, group)
     ell_x = path.tempered(log_q, score, beta)
     ell_y = path.tempered(lq_y, s_y, beta)
     nonfinite = torch.isnan(ell_y) | (ell_y == float("inf"))
@@ -69,6 +69,6 @@ class RandomWalkMH:
         log_u = torch.log(torch.rand(N, generator=generator, device=device, dtype=dtype))
         return z, log_u
 
-    def kernel(self, path, x, log_q, score, beta, step, precond_diag, rand):
+    def kernel(self, path, x, log_q, score, beta, step, precond_diag, rand, group=None):
         z, log_u = rand
-        return rwm_kernel(path, x, log_q, score, beta, step, precond_diag, z, log_u)
+        return rwm_kernel(path, x, log_q, score, beta, step, precond_diag, z, log_u, group)
