@@ -1,0 +1,151 @@
+"""Checks for the XRR target (run with the layercount venv):
+
+    PYTHONPATH=src ../layercount/.venv/bin/python -m pytest -q benchmarks/test_xrr.py
+
+CPU / float64 only (keeps the GPU free for timed runs).
+"""
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).parent))
+import xrr as X  # noqa: E402
+
+import ns_ref  # noqa: E402  (layercount, on the path via xrr)
+import params as P  # noqa: E402
+
+F64 = torch.float64
+
+
+@pytest.fixture(scope="module", params=[1, 2, 4])
+def problem(request):
+    K = request.param
+    d = X.simulate_curves(K, 6, seed=50 + K) if K != 4 else X.load_npe_testset(6)
+    return K, d, X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=F64)
+
+
+def test_likelihood_matches_layercount_ns_reference(problem):
+    """Independent float64 numpy Parratt (ns_ref) vs the torch Abeles path."""
+    K, d, pr = problem
+    g = torch.Generator().manual_seed(0)
+    for c in range(3):
+        z = torch.tensor(d["z_true"][c], dtype=F64)[None] + 0.3 * torch.randn(20, pr.NS, generator=g, dtype=F64)
+        ll = pr.log_likelihood(z, torch.full((20,), c))
+        u = torch.sigmoid(z).numpy()
+        full = np.concatenate([u, np.full((20, pr.DIM - pr.NS), 0.5)], 1)
+        # layercount's own nested-sampling log-likelihood (unit cube -> -inf outside contrast)
+        loglike = ns_ref.loglike_factory(d["q"], d["y"][c], float(d["s"][c]), K)
+        ref = np.array([loglike(full[i]) for i in range(20)])
+        fin = np.isfinite(ref)
+        assert np.array_equal(fin, np.isfinite(pr.log_reference(z).numpy()))
+        np.testing.assert_allclose(ll.numpy()[fin], ref[fin], rtol=1e-9, atol=1e-6)
+
+
+def test_group_index_selects_curve(problem):
+    K, d, pr = problem
+    z = torch.tensor(d["z_true"][:3], dtype=F64)
+    a = pr.log_likelihood(z, torch.tensor([0, 1, 2]))
+    b = pr.log_likelihood(z, torch.tensor([2, 1, 0]))
+    assert a[1] == b[1] and a[0] != b[0]
+    # the true parameters fit their own curve better than another curve's, on average
+    assert pr.log_likelihood(z[:1], torch.tensor([0])) > pr.log_likelihood(z[:1], torch.tensor([1]))
+
+
+def test_reference_sampler_is_the_prior(problem):
+    """u = sigmoid(z) must be uniform on the contrast-feasible cube: non-SLD coordinates
+    exactly uniform; SLD block matches params.sample_unit; contrast always satisfied."""
+    K, d, pr = problem
+    g = torch.Generator().manual_seed(1)
+    z = pr.sample_reference(40000, generator=g, device="cpu", dtype=F64)
+    assert torch.isfinite(pr.log_reference(z)).all()
+    u = torch.sigmoid(z).numpy()
+    ref = P.sample_unit(K, 40000, np.random.default_rng(2))[:, :pr.NS]
+    from scipy.stats import ks_2samp, kstest
+    for j in range(pr.NS):
+        if K <= j < 2 * K:
+            assert ks_2samp(u[:, j], ref[:, j]).pvalue > 1e-3, j
+        else:
+            assert kstest(u[:, j], "uniform").pvalue > 1e-3, j
+
+
+def test_log_reference_is_logistic_and_contrast_gated(problem):
+    K, d, pr = problem
+    z = torch.randn(1000, pr.NS, dtype=F64)
+    lp = pr.log_reference(z)
+    logistic = torch.distributions.TransformedDistribution(
+        torch.distributions.Uniform(torch.zeros(()), torch.ones(()), validate_args=False),
+        [torch.distributions.transforms.SigmoidTransform().inv])
+    ref = sum(logistic.log_prob(z[:, j].float()).double() for j in range(pr.NS))
+    ok = torch.isfinite(lp)
+    torch.testing.assert_close(lp[ok], ref[ok], rtol=1e-5, atol=1e-4)
+    rho = P.RHO_RANGE[0] + (P.RHO_RANGE[1] - P.RHO_RANGE[0]) * torch.sigmoid(z[:, K:2 * K])
+    expect_ok = (rho.diff(dim=1).abs() >= P.D_RHO_MIN).all(1) if K > 1 else torch.ones(1000, dtype=torch.bool)
+    assert torch.equal(ok, expect_ok)
+
+
+def test_short_nrpt_run_on_xrr(problem):
+    """Smoke: grouped NRPT runs on XRR with finite caches and no nonfinite events."""
+    from nrptorch import NRPT, RandomWalkMH
+    K, d, pr = problem
+    s = NRPT(pr.path(), RandomWalkMH(0.3), n_temperatures=6, n_ladders=2 * pr.G, n_groups=pr.G,
+             dtype=F64, seed=0)
+    st, _ = s.warmup(s.initialize(), 150, adapt_schedule=True, adapt_local=True)
+    res = s.sample(st, 50)
+    assert torch.isfinite(res.state.log_q).all() and torch.isfinite(res.state.score).all()
+    assert res.diagnostics["nonfinite_local"] == 0 and res.diagnostics["nonfinite_reference"] == 0
+
+
+def test_batched_stretch_move_equals_torchemcee():
+    """E = 1, same global RNG stream: bitwise equal chains to panpe torchemcee StretchMove."""
+    from panpe.likelihood_refinement.mcmc.torchemcee import StretchMove, run_mcmc
+    import ensemble as EN
+    D, W, steps = 3, 16, 25
+    A = torch.tensor([[2.0, 0.3, 0.0], [0.3, 1.0, 0.2], [0.0, 0.2, 0.5]], dtype=F64)
+    prec = torch.linalg.inv(A)
+
+    def lp(x, group=None):
+        return -0.5 * ((x @ prec) * x).sum(-1)
+    x0 = torch.randn(W, D, generator=torch.Generator().manual_seed(3), dtype=F64)
+    torch.manual_seed(123)
+    np.random.seed(0)
+    backend, st = run_mcmc(x0.clone(), lp, steps, moves=StretchMove(), disable_tqdm=True)
+    ref_chain = backend.get_chain()  # (steps, W, D)
+    torch.manual_seed(123)
+    coords, logp = x0.clone()[None], lp(x0)[None]
+    mine = []
+    for _ in range(steps):
+        rand = EN.draw_like_torchemcee(W, "cpu", F64)
+        coords, logp, _ = EN.stretch_step(coords, logp, lp, rand)
+        mine.append(coords[0].clone())
+    mine = torch.stack(mine)
+    assert ref_chain.shape == mine.shape
+    assert torch.equal(ref_chain, mine)
+
+
+def test_batched_stretch_move_targets_gaussian():
+    """E independent ensembles on different Gaussians: moments match (independent ensembles)."""
+    import ensemble as EN
+    E, W, D = 8, 32, 3
+    mus = torch.linspace(-2, 2, E, dtype=F64)[:, None].expand(E, D)
+    sds = torch.linspace(0.5, 2, E, dtype=F64)
+
+    def lp(x, group):
+        return -0.5 * (((x - mus[group]) / sds[group, None]) ** 2).sum(-1)
+    g = torch.Generator().manual_seed(0)
+    coords = torch.randn(E, W, D, generator=g, dtype=F64) * 3
+    group = torch.arange(E)
+    logp = lp(coords.reshape(-1, D), group.repeat_interleave(W)).view(E, W)
+    keep = []
+    for t in range(6000):
+        coords, logp, _ = EN.stretch_step(coords, logp, lp, EN.draw(E, W, g, "cpu", F64), group=group)
+        if t >= 1000 and t % 10 == 0:
+            keep.append(coords.clone())
+    x = torch.stack(keep)  # (S, E, W, D)
+    m = x.mean((0, 2))
+    v = x.var(dim=(0, 2))
+    assert (m - mus).abs().max() < 0.15 * sds.max(), m
+    assert ((v / sds[:, None] ** 2) - 1).abs().max() < 0.15, v
