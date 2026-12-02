@@ -28,7 +28,7 @@ def pair_lower_indices(K: int, parity: int, device=None) -> Tensor:
 def deo_kernel(betas: Tensor, score: Tensor, log_u: Tensor, lo: Tensor):
     """Pure exchange decision.
 
-    betas (K,), score (B,K), log_u (B,P) with P = len(lo), lo (P,).
+    betas (K,) shared or (B,K) per ladder, score (B,K), log_u (B,P) with P = len(lo), lo (P,).
     Returns perm (B,K) int64 such that new_field[:, k] = field[:, perm[:, k]],
     accept (B,P) bool, log_alpha (B,P) = min(0, log_a) with nonfinite -> -inf,
     nonfinite (B,P) bool.
@@ -37,7 +37,7 @@ def deo_kernel(betas: Tensor, score: Tensor, log_u: Tensor, lo: Tensor):
     hi = lo + 1
     if log_u.shape != (B, lo.numel()):
         raise ValueError(f"log_u must have shape {(B, lo.numel())}, got {tuple(log_u.shape)}")
-    dbeta = (betas[hi] - betas[lo]).to(score.dtype)  # (P,)
+    dbeta = (betas[..., hi] - betas[..., lo]).to(score.dtype)  # (P,) or (B,P)
     log_a = dbeta * (score[:, lo] - score[:, hi])  # (B,P)
     nonfinite = torch.isnan(log_a) | (log_a == float("inf"))
     log_a = torch.where(nonfinite, torch.full_like(log_a, float("-inf")), log_a)
@@ -87,7 +87,7 @@ def masked_exchange_kernel(betas: Tensor, score: Tensor, log_u: Tensor, parity: 
         raise ValueError("masked exchange expects log_u (B, K-1) and parity (B,)")
     lo = torch.arange(K - 1, device=score.device, dtype=torch.int64)
     active = (lo[None, :] % 2) == parity[:, None]
-    dbeta = (betas[1:] - betas[:-1]).to(score.dtype)
+    dbeta = (betas[..., 1:] - betas[..., :-1]).to(score.dtype)  # (K-1,) or (B,K-1)
     log_a = dbeta * (score[:, :-1] - score[:, 1:])
     bad = torch.isnan(log_a) | (log_a == float("inf"))
     log_a = torch.where(bad | ~active, torch.full_like(log_a, float("-inf")), log_a)

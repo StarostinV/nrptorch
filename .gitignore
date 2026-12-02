@@ -6,3 +6,4 @@ build/
 dist/
 *.pt
 benchmarks/results/*.tmp
+.venv
