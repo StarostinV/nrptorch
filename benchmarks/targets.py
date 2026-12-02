@@ -184,9 +184,9 @@ def gmm(D, M, sep, seed, scale_range=(0.5, 2.0), eig_range=(0.25, 4.0), w_floor=
     Covariance of component m: s_m * Q_m diag(lam_m) Q_m^T with Q_m Haar-random,
     lam ~ logU(eig_range), s_m ~ logU(scale_range) (width disparity between modes).
     Weights ~ Dirichlet(1), floored at w_floor and renormalized.
-    Means: drawn by rejection in a box until every pair is separated by at least
-    `sep` in the Mahalanobis metric of the pooled (average) component covariance
-    in both directions: min(dist_{Sigma_a}, dist_{Sigma_b}) >= sep.
+    Means: drawn by rejection in a box until every pair (a, b) satisfies
+    min(dist_{Sigma_a}(mu_a, mu_b), dist_{Sigma_b}(mu_a, mu_b)) >= sep, where
+    dist_Sigma is the Mahalanobis distance under that component's covariance.
     """
     g = torch.Generator().manual_seed(seed)
     covs, chols = [], []

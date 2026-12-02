@@ -99,7 +99,7 @@ def missed_mode_init(t, n, seed, device, dtype):
     return torch.cat(out)[:n].to(device=device, dtype=dtype)
 
 
-def run_pt(t, K, B, exchange, warmup, n, seed, device, dtype, L=1, init="reference"):
+def run_pt(t, K, B, exchange, warmup, n, seed, device, dtype, L=1, init="reference", thin=1):
     path = make_path(t)
     s = NRPT(path, RandomWalkMH(2.38 / math.sqrt(t.D)), n_temperatures=K, n_ladders=B,
              n_local_steps=L, exchange=exchange, device=device, dtype=dtype, seed=seed)
@@ -110,7 +110,7 @@ def run_pt(t, K, B, exchange, warmup, n, seed, device, dtype, L=1, init="referen
     st, winfo = s.warmup(st, warmup, adaptation=AdaptationConfig())
     sync(device)
     t1 = time.perf_counter()
-    res = s.sample(st, n)
+    res = s.sample(st, n, thin=thin)
     sync(device)
     t2 = time.perf_counter()
     d = res.diagnostics
@@ -131,7 +131,7 @@ def run_pt(t, K, B, exchange, warmup, n, seed, device, dtype, L=1, init="referen
     return res.samples, t1 - t0, t2 - t1, evals_per_sweep, extra
 
 
-def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig(), init="reference"):
+def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig(), init="reference", thin=1):
     """Untempered batched RWM with the same round-based adaptation (no schedule)."""
     path = make_path(t)
     D = t.D
@@ -181,13 +181,14 @@ def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig(), init="
                 log_step = torch.tensor(math.log(2.38 / math.sqrt(D)), device=device, dtype=dtype)
         sync(device)
         t1 = time.perf_counter()
-        out = torch.empty(n, C, D, dtype=dtype, device=device)
+        out = torch.empty(n // thin, C, D, dtype=dtype, device=device)
         nacc = torch.zeros((), device=device, dtype=torch.int64)
         for i in range(n):
             x, lq, sc, acc, bad = step(x, lq, sc, log_step)
             nacc += acc.sum()
             bad_s += bad.sum()
-            out[i].copy_(x)
+            if (i + 1) % thin == 0:
+                out[(i + 1) // thin - 1].copy_(x)
         sync(device)
         t2 = time.perf_counter()
     extra = dict(local_acc_min=float(nacc) / (n * C), local_acc_max=float(nacc) / (n * C),
@@ -236,7 +237,8 @@ def metrics(samples: torch.Tensor, t: T.Target) -> dict:
             gmm_w_err_max=float((w_hat - w).abs().max()),
             gmm_missed=int((w_hat < w / 10).sum()),  # components with < 10% of their mass
             gmm_n_comp=M,
-            gmm_tv_se=float(0.5 * (per_chain - w).abs().sum(1).std() / math.sqrt(C)) if C > 1 else None,
+            # SE of the pooled statistic: bootstrap over chains (chains are the independent units)
+            gmm_tv_se=_boot_tv_se(per_chain, w) if C > 1 else None,
             # chains that visit every component at least once (responsibility > 0.5 in some draw)
             gmm_frac_chains_all=float(((r > 0.5).any(0).all(-1)).double().mean()),
             cov_err=float(((cov_hat - t.truth["cov"]) / torch.outer(sdt, sdt)).abs().max()),
@@ -254,6 +256,15 @@ def metrics(samples: torch.Tensor, t: T.Target) -> dict:
     return out
 
 
+def _boot_tv_se(per_chain: torch.Tensor, w: torch.Tensor, n_boot: int = 2000, seed: int = 0) -> float:
+    """SD over chain-bootstrap resamples of 0.5 * sum_m |mean_c(per_chain)_m - w_m|."""
+    g = torch.Generator().manual_seed(seed)
+    C = per_chain.shape[0]
+    idx = torch.randint(C, (n_boot, C), generator=g)
+    tv = 0.5 * (per_chain[idx].mean(1) - w).abs().sum(-1)
+    return float(tv.std())
+
+
 def run_one(cfg: dict, device, dtype) -> dict:
     t = T.get(cfg["target"])
     torch.manual_seed(0)
@@ -268,10 +279,11 @@ def run_one(cfg: dict, device, dtype) -> dict:
     if cfg["method"] in ("nrpt", "rpt"):
         samples, tw, ts, eps, extra = run_pt(
             t, cfg["K"], cfg["B"], "deo" if cfg["method"] == "nrpt" else "reversible",
-            cfg["warmup"], cfg["n"], cfg["seed"], device, dtype, init=init)
+            cfg["warmup"], cfg["n"], cfg["seed"], device, dtype, init=init, thin=cfg.get("thin", 1))
     else:
         samples, tw, ts, eps, extra = run_rwm(t, cfg["K"] * cfg["B"], cfg["warmup"], cfg["n"],
-                                              cfg["seed"], device, dtype, init=init)
+                                              cfg["seed"], device, dtype, init=init,
+                                              thin=cfg.get("thin", 1))
     m = metrics(samples, t)
     rec = dict(cfg, D=t.D, family=t.family, device=str(device), dtype=str(dtype),
                t_warmup=tw, t_sample=ts, evals_per_sweep=eps,
@@ -283,6 +295,7 @@ def run_one(cfg: dict, device, dtype) -> dict:
     rec["ess_bulk_per_s"] = m["ess_bulk_min"] / ts
     rec["ess_bulk_per_s_total"] = m["ess_bulk_min"] / (tw + ts)
     rec["ess_bulk_per_Meval"] = m["ess_bulk_min"] / (eps * cfg["n"] / 1e6)
+    rec["thin"] = cfg.get("thin", 1)
     if "ind_ess" in m:
         rec["ind_ess_per_s"] = m["ind_ess"] / ts if m["ind_ess"] == m["ind_ess"] else 0.0
     return rec
@@ -311,13 +324,17 @@ def allocation_suite(targets=("mix_sep_10", "funnel_10", "gauss_iso_16"),
 def gmm_suite(seeds=(0, 1, 2), K=128, B=16, warmup=4096, n=8192):
     """K = 128: the prior-like reference is broad, so the barrier grows ~ D log(width ratio);
     sweep cost is flat to ~16k states on the GPU, so the larger ladder is nearly free.
-    RWM gets B*K = 2048 chains (equal evaluations per sweep)."""
+    RWM gets B*K = 2048 chains (equal evaluations per sweep). Every 4th production
+    draw is kept (2048 per chain): diagnostics on 8192 x 2048 x 32 full draws take
+    ~10 min per run on the CPU. ESS is computed on the retained draws, so it can only
+    be lower than on the full chain (by at most 4x, when draws are nearly independent);
+    the same thinning applies to every method."""
     for target in T.GMM_SUITE:
         for init in ("reference", "missed"):
             for seed in seeds:
                 for method in ("nrpt", "rpt", "rwm"):
                     yield dict(suite="gmm", target=target, method=method, K=K, B=B,
-                               warmup=warmup, n=n, seed=seed, init=init)
+                               warmup=warmup, n=n, seed=seed, init=init, thin=4)
 
 
 SUITES = {"main": main_suite, "allocation": allocation_suite, "gmm": gmm_suite}
@@ -325,7 +342,7 @@ SUITES = {"main": main_suite, "allocation": allocation_suite, "gmm": gmm_suite}
 
 def key(c, device, dtype, commit, hardware):
     return (c["suite"], c["target"], c["method"], c["K"], c["B"], c["warmup"], c["n"], c["seed"],
-            c.get("init", "reference"), str(device), str(dtype), commit, hardware)
+            c.get("init", "reference"), c.get("thin", 1), str(device), str(dtype), commit, hardware)
 
 
 def main():
