@@ -1,0 +1,288 @@
+"""Benchmark runner (spec section 11).
+
+Methods (same random-walk kernel and the same warmup adaptation everywhere):
+  nrpt  NRPT, deterministic even-odd exchange, adaptive schedule + local tuning
+  rpt   same with randomized parity (reversible baseline)
+  rwm   untempered batched RWM at beta = 1, C = B*K chains (equal target
+        evaluations per sweep: NRPT spends B*(1 + L*(K-1)) = B*K at L = 1),
+        step size + diagonal preconditioner adapted with the same round scheme
+
+Budget: identical warmup and production sweep counts, hence identical target
+evaluation counts across methods. Wall time is CUDA-synchronized.
+
+Metrics on production cold draws (S, C, D), chains = independent ladders
+(or independent RWM chains):
+  ess_bulk_min / ess_tail_min / ess_mean_min : min over the first <=16 coords
+  rhat_max                                    : rank-normalized split R-hat
+  mean_err  = max_d |mean_hat_d - mu_d| / sd_d (truth from 1e6 exact draws)
+  sd_err    = max_d |sd_hat_d / sd_d - 1|
+  w_hat, w_se: indicator weight and its between-chain standard error
+  frac_switch: fraction of chains whose cold draws visit both modes
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).parent))
+import targets as T  # noqa: E402
+
+from nrptorch import (NRPT, AdaptationConfig, DiagNormalReference, GeometricPath,  # noqa: E402
+                      RandomWalkMH)
+from nrptorch import diagnostics as dg  # noqa: E402
+from nrptorch.explorers import rwm_kernel  # noqa: E402
+
+MAX_COORDS = 16
+
+
+def sync(device):
+    if torch.device(device).type == "cuda":
+        torch.cuda.synchronize()
+
+
+def make_path(t: T.Target):
+    ref = DiagNormalReference(torch.zeros(t.D, dtype=torch.float64), t.ref_scale)
+    return GeometricPath(ref.log_prob, ref.sample, log_target=t.log_prob)
+
+
+def provenance(device):
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"],
+                                         cwd=Path(__file__).parent, text=True).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain", "--", "src", "benchmarks"],
+                                             cwd=Path(__file__).parent, text=True).strip())
+    except Exception:
+        commit, dirty = "unknown", True
+    dev = torch.device(device)
+    return dict(commit=commit, dirty=dirty, torch=torch.__version__,
+                cuda=torch.version.cuda,
+                hardware=torch.cuda.get_device_name(dev) if dev.type == "cuda" else "cpu")
+
+
+# ------------------------------------------------------------------ methods
+def run_pt(t, K, B, exchange, warmup, n, seed, device, dtype, L=1):
+    path = make_path(t)
+    s = NRPT(path, RandomWalkMH(2.38 / math.sqrt(t.D)), n_temperatures=K, n_ladders=B,
+             n_local_steps=L, exchange=exchange, device=device, dtype=dtype, seed=seed)
+    sync(device)
+    t0 = time.perf_counter()
+    st = s.initialize()
+    st, winfo = s.warmup(st, warmup, adaptation=AdaptationConfig())
+    sync(device)
+    t1 = time.perf_counter()
+    res = s.sample(st, n)
+    sync(device)
+    t2 = time.perf_counter()
+    d = res.diagnostics
+    extra = dict(
+        round_trip_rate=d["round_trip_rate"], barrier=d["barrier_estimate"],
+        predicted_rt=d.get("predicted_round_trip_rate"),
+        edge_rej_min=float(np.nanmin(d["edge_rejection"].numpy())),
+        edge_rej_max=float(np.nanmax(d["edge_rejection"].numpy())),
+        local_acc_min=float(np.nanmin(d["local_accept_rate"].numpy())),
+        local_acc_max=float(np.nanmax(d["local_accept_rate"].numpy())),
+        nonfinite=d["nonfinite_local"] + d["nonfinite_exchange"] + d["nonfinite_reference"],
+        betas=[round(float(b), 6) for b in res.state.betas],
+        warmup_barrier=[round(r["barrier"], 4) for r in winfo["rounds"]],
+    )
+    evals_per_sweep = B * (1 + L * (K - 1))
+    return res.samples, t1 - t0, t2 - t1, evals_per_sweep, extra
+
+
+def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig()):
+    """Untempered batched RWM with the same round-based adaptation (no schedule)."""
+    path = make_path(t)
+    D = t.D
+    gen = torch.Generator(device=device).manual_seed(seed)
+    sync(device)
+    t0 = time.perf_counter()
+    with torch.no_grad():
+        x = path.sample_reference(C, generator=gen, device=device, dtype=dtype)
+        lq, sc = path.components(x)
+        beta = torch.ones(C, device=device, dtype=dtype)
+        log_step = torch.tensor(math.log(2.38 / math.sqrt(D)), device=device, dtype=dtype)
+        pre = torch.ones(C, D, device=device, dtype=dtype)
+
+        def step(x, lq, sc, log_step):
+            z = torch.randn(C, D, generator=gen, device=device, dtype=dtype)
+            lu = torch.log(torch.rand(C, generator=gen, device=device, dtype=dtype))
+            return rwm_kernel(path, x, lq, sc, beta, log_step.exp().expand(C), pre, z, lu)
+
+        lens = cfg.round_lengths(warmup)
+        for r, nr in enumerate(lens):
+            last = r == len(lens) - 1
+            nd = int(cfg.discard_frac * nr)
+            s1 = torch.zeros(D, device=device, dtype=torch.float64)
+            s2 = torch.zeros(D, device=device, dtype=torch.float64)
+            cnt = 0
+            for i in range(nr):
+                x, lq, sc, acc, _ = step(x, lq, sc, log_step)
+                gamma = cfg.rm_scale / (i + 1) ** cfg.rm_kappa
+                log_step = (log_step + gamma * (acc.to(dtype).mean() - cfg.target_accept)).clamp(
+                    math.log(cfg.min_step), math.log(cfg.max_step))
+                if i >= nd:
+                    xd = x.double()
+                    s1 += xd.sum(0)
+                    s2 += (xd * xd).sum(0)
+                    cnt += C
+            if not last and cnt > 1:
+                mean = s1 / cnt
+                var = (s2 / cnt - mean ** 2).clamp(min=0) * cnt / (cnt - 1)
+                w = cnt / (cnt + cfg.precond_prior_n)
+                v = (w * var + (1 - w) * cfg.precond_floor).clamp(min=cfg.precond_floor)
+                pre = v.to(dtype).expand(C, D).clone()
+                log_step = torch.tensor(math.log(2.38 / math.sqrt(D)), device=device, dtype=dtype)
+        sync(device)
+        t1 = time.perf_counter()
+        out = torch.empty(n, C, D, dtype=dtype, device=device)
+        nacc = torch.zeros((), device=device, dtype=torch.int64)
+        for i in range(n):
+            x, lq, sc, acc, _ = step(x, lq, sc, log_step)
+            nacc += acc.sum()
+            out[i].copy_(x)
+        sync(device)
+        t2 = time.perf_counter()
+    extra = dict(local_acc_min=float(nacc) / (n * C), local_acc_max=float(nacc) / (n * C))
+    return out, t1 - t0, t2 - t1, C, extra
+
+
+# ------------------------------------------------------------------ metrics
+def metrics(samples: torch.Tensor, t: T.Target) -> dict:
+    x = samples.detach().double().cpu()
+    S, C, D = x.shape
+    dims = list(range(min(D, MAX_COORDS)))
+    eb, et, em, rh = [], [], [], []
+    for d in dims:
+        xd = x[:, :, d].numpy()
+        eb.append(dg.ess_bulk(xd))
+        et.append(dg.ess_tail(xd))
+        em.append(dg.ess_mean(xd))
+        rh.append(dg.rhat(xd) if C > 1 else float("nan"))
+    mu, sd = t.truth["mean"], t.truth["sd"]
+    m_hat = x.mean((0, 1))
+    s_hat = x.reshape(-1, D).std(0)
+    out = dict(
+        S=S, C=C,
+        ess_bulk_min=float(np.nanmin(eb)), ess_tail_min=float(np.nanmin(et)),
+        ess_mean_min=float(np.nanmin(em)), rhat_max=float(np.nanmax(rh)) if C > 1 else None,
+        mean_err=float(((m_hat - mu).abs() / sd).max()),
+        sd_err=float((s_hat / sd - 1).abs().max()),
+    )
+    if t.indicator is not None:
+        ind = t.indicator(x).double()  # (S, C)
+        per_chain = ind.mean(0)
+        out.update(
+            w_true=t.truth["w_ind"], w_hat=float(per_chain.mean()),
+            w_se=float(per_chain.std() / math.sqrt(C)) if C > 1 else None,
+            w_err=abs(float(per_chain.mean()) - t.truth["w_ind"]),
+            ind_ess=dg.ess_mean(ind.numpy()),
+            frac_switch=float(((per_chain > 0) & (per_chain < 1)).double().mean()),
+        )
+    return out
+
+
+def run_one(cfg: dict, device, dtype) -> dict:
+    t = T.get(cfg["target"])
+    torch.manual_seed(0)
+    if torch.device(device).type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    if cfg["method"] in ("nrpt", "rpt"):
+        samples, tw, ts, eps, extra = run_pt(
+            t, cfg["K"], cfg["B"], "deo" if cfg["method"] == "nrpt" else "reversible",
+            cfg["warmup"], cfg["n"], cfg["seed"], device, dtype)
+    else:
+        samples, tw, ts, eps, extra = run_rwm(t, cfg["K"] * cfg["B"], cfg["warmup"], cfg["n"],
+                                              cfg["seed"], device, dtype)
+    m = metrics(samples, t)
+    rec = dict(cfg, D=t.D, family=t.family, device=str(device), dtype=str(dtype),
+               t_warmup=tw, t_sample=ts, evals_per_sweep=eps,
+               evals_total=eps * (cfg["warmup"] + cfg["n"]),
+               peak_mem_mb=(torch.cuda.max_memory_allocated() / 2 ** 20
+                            if torch.device(device).type == "cuda" else None),
+               **m, **extra)
+    rec["ess_bulk_per_s"] = m["ess_bulk_min"] / ts
+    rec["ess_bulk_per_s_total"] = m["ess_bulk_min"] / (tw + ts)
+    rec["ess_bulk_per_Meval"] = m["ess_bulk_min"] / (eps * cfg["n"] / 1e6)
+    if "ind_ess" in m:
+        rec["ind_ess_per_s"] = m["ind_ess"] / ts if m["ind_ess"] == m["ind_ess"] else 0.0
+    return rec
+
+
+# ------------------------------------------------------------------ suites
+def main_suite(seeds=(0, 1, 2), K=32, B=16, warmup=4096, n=8192):
+    for target in T.SUITE:
+        for seed in seeds:
+            for method in ("nrpt", "rpt", "rwm"):
+                yield dict(suite="main", target=target, method=method, K=K, B=B,
+                           warmup=warmup, n=n, seed=seed)
+
+
+def allocation_suite(targets=("mix_sep_10", "funnel_10", "gauss_iso_16"),
+                     Ks=(8, 16, 32, 64, 128, 256), Bs=(4, 16, 64), warmup=4096, n=8192, seed=0):
+    for target in targets:
+        for K in Ks:
+            for B in Bs:
+                yield dict(suite="allocation", target=target, method="nrpt", K=K, B=B,
+                           warmup=warmup, n=n, seed=seed)
+
+
+SUITES = {"main": main_suite, "allocation": allocation_suite}
+
+
+def key(c):
+    return (c["suite"], c["target"], c["method"], c["K"], c["B"], c["warmup"], c["n"], c["seed"])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("suite", choices=list(SUITES) + ["smoke"])
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--dtype", default="float32", choices=["float32", "float64"])
+    args = ap.parse_args()
+    dtype = getattr(torch, args.dtype)
+    if args.suite == "smoke":
+        cfgs = [dict(suite="smoke", target=tg, method=m, K=8, B=4, warmup=300, n=400, seed=0)
+                for tg in T.SUITE for m in ("nrpt", "rpt", "rwm")]
+    else:
+        cfgs = list(SUITES[args.suite]())
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    done = set()
+    if out.exists():
+        for line in out.read_text().splitlines():
+            r = json.loads(line)
+            done.add(key(r))
+    prov = provenance(args.device)
+    if prov["dirty"] and args.suite != "smoke":
+        print("WARNING: src/ or benchmarks/ has uncommitted changes", flush=True)
+    for i, c in enumerate(cfgs):
+        if key(c) in done:
+            continue
+        t0 = time.time()
+        try:
+            rec = run_one(c, args.device, dtype)
+            rec["status"] = "ok"
+        except Exception as e:  # record failures instead of dropping them (spec 11)
+            rec = dict(c, status="error", error=f"{type(e).__name__}: {e}")
+        rec.update(prov)
+        with out.open("a") as f:
+            f.write(json.dumps(rec, default=float) + "\n")
+        print(f"[{i + 1}/{len(cfgs)}] {c['target']} {c['method']} K={c['K']} B={c['B']} "
+              f"seed={c['seed']} -> {rec['status']} "
+              f"ess_bulk={rec.get('ess_bulk_min', float('nan')):.0f} "
+              f"t={time.time() - t0:.1f}s", flush=True)
+
+
+if __name__ == "__main__":
+    main()
