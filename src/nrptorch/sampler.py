@@ -215,7 +215,8 @@ class NRPT:
             D = x.shape[1]
             x = x.view(B, K, D)
         else:
-            x = torch.as_tensor(x0).detach().to(device=self.device, dtype=self.dtype)
+            x = (x0.detach().to(device=self.device, dtype=self.dtype) if isinstance(x0, Tensor)
+                 else torch.as_tensor(x0, device=self.device, dtype=self.dtype))
             if x.dim() != 3 or x.shape[:2] != (B, K):
                 raise ShapeError(f"x0 must have shape ({B}, {K}, D), got {tuple(x.shape)}")
             D = x.shape[2]

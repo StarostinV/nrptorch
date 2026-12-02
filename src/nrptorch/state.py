@@ -124,7 +124,10 @@ class NRPTState:
     @staticmethod
     def from_dict(d: dict, device=None) -> "NRPTState":
         def mv(v):
-            return v.to(device) if (device is not None and isinstance(v, Tensor)) else v
+            if not isinstance(v, Tensor):
+                return v
+            v = v.detach()
+            return v.to(device) if device is not None else v
         diag = Diagnostics(**{k: mv(v) for k, v in d["diagnostics"].items()})
         kw = {k: mv(v) for k, v in d.items() if k != "diagnostics"}
         return NRPTState(diagnostics=diag, **kw)

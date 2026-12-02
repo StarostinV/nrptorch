@@ -255,7 +255,8 @@ def test_no_autograd_graph_across_sweeps(gauss):
     ref = DiagNormalReference(loc, torch.ones(gauss.D, dtype=F64))
     path = GeometricPath(ref.log_prob, ref.sample, log_likelihood=lambda x: -w * x[:, 0] ** 2)
     betas = torch.linspace(0, 1, 4, dtype=F64, requires_grad=True)
-    s = NRPT(path, RandomWalkMH(torch.tensor(0.5, requires_grad=True)), betas=betas,
+    step = torch.full((4,), 0.5, dtype=F64, requires_grad=True) * 1  # graph-bearing, length K
+    s = NRPT(path, RandomWalkMH(step), betas=betas,
              n_ladders=3, dtype=F64)
     x0 = (torch.zeros(1, 1, gauss.D, dtype=F64, requires_grad=True) * 1).expand(3, 4, gauss.D)
     for st in (s.initialize(), s.initialize(x0)):
@@ -350,3 +351,17 @@ def test_cpu_indexed_device_accepted(gauss):
     s = NRPT(gauss.path(), RandomWalkMH(0.5), n_temperatures=3, n_ladders=2, device="cpu:0",
              dtype=F64)
     s.sample(s.initialize(), 2)
+
+
+def test_list_x0_keeps_float64_precision(gauss):
+    s = NRPT(gauss.path(), RandomWalkMH(0.5), n_temperatures=2, n_ladders=1, dtype=F64)
+    x0 = [[[1.0000000001] * gauss.D] * 2]
+    assert s.initialize(x0).x[0, 0, 0].item() == 1.0000000001
+
+
+def test_restore_detaches_graph_bearing_checkpoint(gauss):
+    s = NRPT(gauss.path(), RandomWalkMH(0.5), n_temperatures=3, n_ladders=2, dtype=F64)
+    ck = s.checkpoint(s.initialize())
+    ck["state"]["betas"] = ck["state"]["betas"].clone().requires_grad_(True) * 1
+    st = s.restore(ck)
+    _no_graph(st.betas, s.betas, s.sample(st, 2).state.betas)
