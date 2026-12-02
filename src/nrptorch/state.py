@@ -32,6 +32,7 @@ class Diagnostics:
     local_accepts: Tensor  # (K,) int64
     nonfinite_local: Tensor  # () int64: NaN/+inf proposals
     nonfinite_exchange: Tensor  # () int64: NaN/+inf exchange log ratios
+    nonfinite_reference: Tensor  # () int64: refresh draws with nonfinite log_q or NaN/+inf score
     trip_state: Tensor  # (B,K) int64, indexed by replica label (not slot)
     round_trips: Tensor  # (B,) int64, completed reference->target->reference trips
 
@@ -49,11 +50,12 @@ class Diagnostics:
             local_accepts=torch.zeros(K, **i64),
             nonfinite_local=torch.zeros((), **i64),
             nonfinite_exchange=torch.zeros((), **i64),
+            nonfinite_reference=torch.zeros((), **i64),
             trip_state=torch.zeros(B, K, **i64),
             round_trips=torch.zeros(B, **i64),
         )
 
-    def summary(self) -> dict:
+    def summary(self, exchange: str = "deo") -> dict:
         """Host-side summary (synchronizes; call outside hot loops).
 
         Round-trip convention: a label's trip starts when it is observed at
@@ -61,7 +63,8 @@ class Diagnostics:
         its next observation at slot 0. Only completed trips are counted.
         ``round_trip_rate`` = completed trips / (sweeps * ladders), i.e. trips
         per sweep per ladder summed over the K labels of a ladder.
-        ``predicted_round_trip_rate`` is the idealized-exploration formula
+        ``predicted_round_trip_rate`` (DEO only; omitted for the reversible
+        baseline) is the idealized-exploration formula
         1 / (2 + 2 * sum_i r_i / (1 - r_i)) with r_i the mean edge rejection.
         """
         att = self.edge_attempts.double().cpu()
@@ -83,10 +86,11 @@ class Diagnostics:
                 torch.full_like(latt, float("nan"))),
             nonfinite_local=int(self.nonfinite_local),
             nonfinite_exchange=int(self.nonfinite_exchange),
+            nonfinite_reference=int(self.nonfinite_reference),
             round_trips_per_ladder=self.round_trips.cpu(),
             round_trip_rate=float(self.round_trips.sum()) / (n * B),
         )
-        if torch.isfinite(r).all():
+        if exchange == "deo" and torch.isfinite(r).all():
             out["predicted_round_trip_rate"] = float(1.0 / (2.0 + 2.0 * (r / (1 - r)).sum()))
         return out
 

@@ -201,3 +201,91 @@ def test_restore_rejects_incompatible_checkpoint(gauss):
     b = NRPT(gauss.path(), RandomWalkMH(0.5), n_temperatures=5, n_ladders=2, dtype=F64)
     with pytest.raises(ValueError):
         b.restore(ck)
+
+
+# ------------------------------------------------------ review regressions
+@pytest.mark.slow
+def test_gaussian_posterior_via_log_target_route(gauss):
+    path = GeometricPath(gauss.prior.log_prob, gauss.prior.sample,
+                         log_target=lambda x: gauss.prior.log_prob(x) + gauss.log_likelihood(x))
+    B = 32
+    s = NRPT(path, RandomWalkMH(0.5), n_temperatures=8, n_ladders=B, dtype=F64, seed=6)
+    st, _ = s.warmup(s.initialize(), 500)
+    x = s.sample(st, 3000).samples
+    m, v = gauss.tempered_moments(1.0)
+    zm = ladder_z(x.mean(0), m)
+    c = x - m
+    zc = ladder_z((c[..., 0] * c[..., 1]).mean(0)[:, None], torch.zeros(1, dtype=F64))
+    # quantiles: P(x_d < m_d) = 0.5
+    zq = ladder_z((x < m).double().mean(0), torch.full((gauss.D,), 0.5, dtype=F64))
+    # t(31) tails at 4.5 are ~1e-4 per statistic; 5 statistics
+    assert max(zm.abs().max(), zc.abs().max(), zq.abs().max()) < 4.5, (zm, zc, zq)
+
+
+def test_reference_refresh_nonfinite_is_counted_and_confined():
+    ref = DiagNormalReference(torch.zeros(1, dtype=F64), torch.ones(1, dtype=F64))
+
+    def bad_log_ref(x):  # broken reference evaluator: NaN for x > 0
+        lp = ref.log_prob(x)
+        return torch.where(x[:, 0] > 0, torch.full_like(lp, math.nan), lp)
+
+    path = GeometricPath(bad_log_ref, ref.sample, log_likelihood=lambda x: torch.zeros_like(x[:, 0]))
+    s = NRPT(path, RandomWalkMH(0.1), n_temperatures=2, n_ladders=64, n_local_steps=0,
+             dtype=F64, seed=2)
+    st = s.initialize(-torch.rand(64, 2, 1, dtype=F64) - 0.1)
+    res = s.sample(st, 50)
+    assert torch.isfinite(res.state.log_q[:, 1]).all()
+    assert (res.samples < 0).all()
+    assert res.diagnostics["nonfinite_reference"] > 0
+    s2 = NRPT(path, RandomWalkMH(0.1), n_temperatures=2, n_ladders=64, n_local_steps=0,
+              dtype=F64, seed=2, nonfinite="raise")
+    with pytest.raises(NonFiniteError, match="reference"):
+        s2.sample(s2.initialize(-torch.rand(64, 2, 1, dtype=F64) - 0.1), 50)
+
+
+def test_no_autograd_graph_across_sweeps(gauss):
+    w = torch.tensor(1.0, dtype=F64, requires_grad=True)
+    path = GeometricPath(gauss.prior.log_prob, gauss.prior.sample,
+                         log_likelihood=lambda x: -w * x[:, 0] ** 2)
+    s = NRPT(path, RandomWalkMH(0.5), n_temperatures=4, n_ladders=3, dtype=F64)
+    st = s.initialize()
+    res = s.sample(st, 5)
+    st2, _ = s.warmup(res.state, 3)
+    for t in (st.score, res.state.score, st2.score, st2.log_q, st2.x,
+              st2.diagnostics.edge_accept_prob_sum):
+        assert not t.requires_grad and t.grad_fn is None
+
+
+def test_float32_cast_ladder_rejected(gauss):
+    with pytest.raises(ValueError, match="cast"):
+        NRPT(gauss.path(), RandomWalkMH(0.5), betas=[0, 0.5, 0.500000001, 1], dtype=torch.float32)
+
+
+def test_thinning_invariant_to_chunking(gauss):
+    def make():
+        return NRPT(gauss.path(), RandomWalkMH(0.5), n_temperatures=4, n_ladders=2, dtype=F64, seed=8)
+    a = make()
+    full = a.sample(a.initialize(), 9, thin=3).samples
+    b = make()
+    r1 = b.sample(b.initialize(), 4, thin=3)
+    r2 = b.sample(r1.state, 5, thin=3)
+    assert full.shape[0] == 3
+    assert torch.equal(torch.cat([r1.samples, r2.samples]), full)
+
+
+def test_warmup_summary_is_call_local_and_reversible_has_no_deo_prediction(gauss):
+    s = NRPT(gauss.path(), RandomWalkMH(0.5), n_temperatures=4, n_ladders=2, dtype=F64,
+             exchange="reversible")
+    res = s.sample(s.initialize(), 3)
+    assert "predicted_round_trip_rate" not in res.diagnostics
+    _, info = s.warmup(res.state, 2)
+    assert info["n_sweeps"] == 2
+
+
+def test_rwm_kernel_rejects_broadcasting_inputs(gauss):
+    from nrptorch import rwm_kernel
+    ones = torch.ones(2, dtype=F64)
+    with pytest.raises(ValueError, match="beta"):
+        rwm_kernel(gauss.path(), torch.zeros(2, 2, dtype=F64), ones, ones,
+                   torch.ones(2, 1, dtype=F64), ones, torch.ones(2, 2, dtype=F64),
+                   torch.zeros(2, 2, dtype=F64), ones)

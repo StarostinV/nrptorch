@@ -25,6 +25,12 @@ def rwm_kernel(path: GeometricPath, x: Tensor, log_q: Tensor, score: Tensor, bet
     rejected; NaN/+inf proposals are rejected and flagged.
     Returns (x, log_q, score, accept (N,) bool, nonfinite (N,) bool).
     """
+    N, D = x.shape
+    for name, t, shp in (("log_q", log_q, (N,)), ("score", score, (N,)), ("beta", beta, (N,)),
+                         ("step", step, (N,)), ("log_u", log_u, (N,)),
+                         ("precond_diag", precond_diag, (N, D)), ("z", z, (N, D))):
+        if t.shape != shp:
+            raise ValueError(f"rwm_kernel: {name} has shape {tuple(t.shape)}, expected {shp}")
     y = x + step[:, None] * precond_diag.sqrt() * z
     lq_y, s_y = path.components(y)
     ell_x = path.tempered(log_q, score, beta)

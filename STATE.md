@@ -13,9 +13,15 @@ wired via `core.sshCommand`). Nested in llmlib, gitignored there.
 ## Now
 | item | state | next |
 |---|---|---|
-| M0 scalar ref + vectorized exchange | done 2026-12-02, tests pass | codex review |
-| M1 fixed-grid RWM NRPT, CPU/GPU, checkpoint | done 2026-12-02, 55 tests | codex review, then M2 |
+| M0 scalar ref + vectorized exchange | done 2026-12-02 | - |
+| M1 fixed-grid RWM NRPT, CPU/GPU, checkpoint | done 2026-12-02, 62 tests | codex round 2 on fixes |
+| codex round 1 (2026-12-02) | 2 BLOCKING fixed (unchecked reference refresh; autograd graph across sweeps), non-blocking 3-8 fixed, 9 partly (full-covariance + 4th-moment invariance, log_target Gaussian route, quantiles) | log: reviews/ (untracked) |
 | M2 schedule adaptation, step tuning | not started | needs go-ahead |
+
+## Known gaps (from review round 1, accepted for M1)
+- Scalar oracle reuses path.components; float32 statistical accuracy untested;
+  DEO > reversible round-trip test is single-seed; constituent kernels'
+  invariance is tested only as whole sweeps.
 
 ## Open questions
 - See spec section 15 (license, package API for constrained coordinates).

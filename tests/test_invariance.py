@@ -25,19 +25,23 @@ def test_product_law_preserved(gauss, K, L, n_sweeps):
     st = s.initialize(x0)
     for _ in range(n_sweeps):
         st = s.sweep(st)
-    x = st.x
-    zmax = 0.0
-    for k in range(K):
-        m, v = gauss.tempered_moments(float(s.betas[k]))
-        xm = x[:, k].mean(0)
-        xv = x[:, k].var(0)
-        zmax = max(zmax, float(((xm - m) / (v / B).sqrt()).abs().max()))
-        zmax = max(zmax, float(((xv - v) / (v * math.sqrt(2.0 / B))).abs().max()))
-        if k + 1 < K:
-            c = torch.corrcoef(torch.stack([x[:, k, 0], x[:, k + 1, 0]]))[0, 1]
-            zmax = max(zmax, abs(float(c)) * math.sqrt(B))
-    # roughly 5K statistics at |z| < 4.5: family-wise false alarm ~1e-4
-    assert zmax < 4.5, zmax
+    D = gauss.D
+    mus, vs = zip(*(gauss.tempered_moments(float(b)) for b in s.betas))
+    mu = torch.cat(mus)  # (K*D,)
+    sig = torch.diag(torch.cat(vs))  # product law: block-diagonal, here fully diagonal
+    flat = st.x.reshape(B, K * D)
+    zm = (flat.mean(0) - mu) / (sig.diagonal() / B).sqrt()
+    c = flat - mu
+    cov = c.T @ c / B
+    # Gaussian sampling sd of a second moment: sqrt((S_ii S_jj + S_ij^2) / B)
+    sd = ((torch.outer(sig.diagonal(), sig.diagonal()) + sig ** 2) / B).sqrt()
+    zc = (cov - sig) / sd
+    # fourth moments (higher-order dependence) per coordinate: E z^4 = 3, var 96/B
+    zz = c / sig.diagonal().sqrt()
+    z4 = ((zz ** 4).mean(0) - 3) / math.sqrt(96 / B)
+    # ~ (KD)^2/2 + 2KD statistics; |z| < 5 keeps the family-wise false alarm < 1e-4
+    zmax = max(float(zm.abs().max()), float(zc.triu().abs().max()), float(z4.abs().max()))
+    assert zmax < 5.0, zmax
     # swaps must actually have happened for this to test the exchange
     assert int(st.diagnostics.edge_accepts.sum()) > 0.1 * B
 
@@ -70,4 +74,5 @@ def test_vectorized_sweep_matches_scalar_reference(gauss, K, L):
         new = sweep_kernel(s.path, s.explorer, st, rand, s.pairs)
         for a, b in zip((new.x, new.log_q, new.score, new.replica_id), ref):
             torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
-        st = new.replace(parity=1 - st.parity)
+        assert new.parity == 1 - st.parity
+        st = new

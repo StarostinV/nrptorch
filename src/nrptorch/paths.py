@@ -32,6 +32,8 @@ def _check_density_output(name: str, out: Tensor, x: Tensor) -> Tensor:
         raise ShapeError(
             f"{name} must map ({x.shape[0]}, D) -> ({x.shape[0]},); got output shape "
             f"{tuple(out.shape)} for input {tuple(x.shape)}")
+    if out.device != x.device:
+        raise ShapeError(f"{name} returned a tensor on {out.device}, input was on {x.device}")
     if out.dtype != x.dtype:
         out = out.to(x.dtype)
     return out
@@ -67,7 +69,9 @@ class GeometricPath:
         if not isinstance(x, Tensor) or x.dim() != 2 or x.shape[0] != n:
             raise ShapeError(f"sample_reference({n}) must return shape ({n}, D); got "
                              f"{getattr(x, 'shape', type(x))}")
-        if x.dtype != dtype or x.device.type != torch.device(device).type:
+        dev = torch.device(device)
+        if x.dtype != dtype or x.device.type != dev.type or (
+                dev.index is not None and x.device.index != dev.index):
             raise ShapeError(f"sample_reference returned {x.dtype}/{x.device}, "
                              f"expected {dtype}/{device}")
         return x

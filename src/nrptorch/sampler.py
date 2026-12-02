@@ -78,13 +78,25 @@ class SampleResult:
     diagnostics: dict  # host summary for this call's sweeps
 
 
+@torch.no_grad()
 def sweep_kernel(path: GeometricPath, explorer, state: NRPTState, rand: SweepRandomness,
                  pairs: Optional[Sequence[Tensor]] = None) -> NRPTState:
-    """Deterministic sweep given its randomness. Returns the new state."""
+    """Deterministic sweep given its randomness.
+
+    Returns the new state with ``parity = 1 - rand.parity`` (the next DEO
+    parity); the randomized-parity baseline ignores this field.
+    """
     B, K, D = state.shape
     dg = state.diagnostics
-    # 1. exact reference refresh at slot 0 (label stays at its slot)
+    # 1. exact reference refresh at slot 0 (label stays at its slot). An exact
+    # draw must have finite log_q; its score may be finite or -inf (target
+    # zero). Anything else is a broken density: count it, and poison the
+    # cached score with NaN so the exchange rejects (and counts) any swap of
+    # it out of slot 0; the next refresh replaces it. The draw itself is never
+    # conditioned on, which would bias the refresh.
     lq_r, s_r = path.components(rand.x_ref)
+    bad_ref = ~torch.isfinite(lq_r) | torch.isnan(s_r) | (s_r == float("inf"))
+    s_r = torch.where(bad_ref, torch.full_like(s_r, float("nan")), s_r)
     # 2. local exploration at slots 1..K-1, flattened to (B*(K-1), D)
     xs = state.x[:, 1:].reshape(-1, D)
     lq = state.log_q[:, 1:].reshape(-1)
@@ -127,11 +139,12 @@ def sweep_kernel(path: GeometricPath, explorer, state: NRPTState, rand: SweepRan
         local_accepts=dg.local_accepts + torch.cat([zero_local, n_acc]),
         nonfinite_local=dg.nonfinite_local + n_bad,
         nonfinite_exchange=dg.nonfinite_exchange + bad_x.sum(),
+        nonfinite_reference=dg.nonfinite_reference + bad_ref.sum(),
         trip_state=trip_state,
         round_trips=round_trips,
     )
     return replace(state, x=x, log_q=log_q, score=score, replica_id=rid,
-                   parity=state.parity, sweep_index=state.sweep_index + 1, diagnostics=dg)
+                   parity=1 - rand.parity, sweep_index=state.sweep_index + 1, diagnostics=dg)
 
 
 class NRPT:
@@ -152,6 +165,8 @@ class NRPT:
         seed: int = 0,
     ):
         self.device = torch.device(device)
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
         self.dtype = dtype
         if betas is None:
             if n_temperatures is None:
@@ -162,8 +177,9 @@ class NRPT:
             raise ValueError("n_temperatures disagrees with len(betas)")
         if betas.dim() != 1 or betas.numel() < 2:
             raise ValueError("betas must be 1-D with K >= 2")
-        if betas[0] != 0 or betas[-1] != 1 or not (betas.diff() > 0).all():
-            raise ValueError("betas must be strictly increasing from 0 to 1")
+        for b, what in ((betas, "betas"), (betas.to(dtype), f"betas cast to {dtype}")):
+            if b[0] != 0 or b[-1] != 1 or not (b.diff() > 0).all():
+                raise ValueError(f"{what} must be strictly increasing from 0 to 1")
         if exchange not in ("deo", "reversible"):
             raise ValueError("exchange must be 'deo' or 'reversible'")
         if nonfinite not in ("count", "raise"):
@@ -184,6 +200,7 @@ class NRPT:
                       pair_lower_indices(self.K, 1, self.device))
 
     # ------------------------------------------------------------------ init
+    @torch.no_grad()
     def initialize(self, x0: Optional[Tensor] = None, max_retries: int = 100) -> NRPTState:
         """Initial state from exact reference draws (default) or explicit x0 (B,K,D).
 
@@ -242,34 +259,40 @@ class NRPT:
                                      device=self.device, dtype=self.dtype))
         return SweepRandomness(parity=parity, x_ref=x_ref, local=local, log_u_exchange=log_u)
 
+    @torch.no_grad()
     def sweep(self, state: NRPTState) -> NRPTState:
         rand = self.draw_randomness(state)
         new = sweep_kernel(self.path, self.explorer, state, rand, self.pairs)
-        next_parity = 1 - state.parity if self.exchange == "deo" else state.parity
-        return replace(new, parity=next_parity)
+        if self.exchange == "reversible":
+            new = replace(new, parity=state.parity)
+        return new
 
     def _check_nonfinite(self, state: NRPTState) -> None:
         if self.nonfinite == "raise":
             d = state.diagnostics
-            n_l, n_x = int(d.nonfinite_local), int(d.nonfinite_exchange)
-            if n_l or n_x:
-                raise NonFiniteError(f"nonfinite densities: {n_l} local proposals, "
-                                     f"{n_x} exchange ratios (by sweep {state.sweep_index})")
+            n_l, n_x, n_r = (int(d.nonfinite_local), int(d.nonfinite_exchange),
+                             int(d.nonfinite_reference))
+            if n_l or n_x or n_r:
+                raise NonFiniteError(f"nonfinite densities: {n_l} local proposals, {n_x} exchange "
+                                     f"ratios, {n_r} reference draws (by sweep {state.sweep_index})")
 
     def warmup(self, state: NRPTState, n_sweeps: int, adapt_schedule: bool = False):
         """Run sweeps and discard draws; returns (state with reset diagnostics, warmup summary)."""
         if adapt_schedule:
             raise NotImplementedError("schedule adaptation is milestone M2")
+        before = state.diagnostics
         for _ in range(n_sweeps):
             state = self.sweep(state)
         self._check_nonfinite(state)
-        info = state.diagnostics.summary()
+        info = _diff_diagnostics(state.diagnostics, before).summary(self.exchange)
         B, K, _ = state.shape
         return replace(state, diagnostics=Diagnostics.zeros(B, K, self.device)), info
 
     def sample(self, state: NRPTState, n_sweeps: int, thin: int = 1,
                store_device=None) -> SampleResult:
-        """Run n_sweeps sweeps, keeping the cold slot every ``thin`` sweeps.
+        """Run n_sweeps sweeps, keeping the cold slot after every sweep whose
+        global ``sweep_index`` is a multiple of ``thin`` (so retained draws do
+        not depend on how a run is split into calls or resumed).
 
         Diagnostics in the result cover this call only; the returned state
         keeps accumulating (reset with ``reset_diagnostics``).
@@ -277,18 +300,20 @@ class NRPT:
         if thin < 1:
             raise ValueError("thin must be >= 1")
         B, K, D = state.shape
-        S = n_sweeps // thin
+        i0 = state.sweep_index
+        S = (i0 + n_sweeps) // thin - i0 // thin
         out = torch.empty(S, B, D, dtype=self.dtype, device=store_device or self.device)
         before = state.diagnostics
         s = 0
-        for t in range(n_sweeps):
+        for _ in range(n_sweeps):
             state = self.sweep(state)
-            if (t + 1) % thin == 0:
+            if state.sweep_index % thin == 0:
                 out[s].copy_(state.x[:, -1])
                 s += 1
         self._check_nonfinite(state)
-        return SampleResult(samples=out, state=state,
-                            diagnostics=_diff_diagnostics(state.diagnostics, before).summary())
+        return SampleResult(
+            samples=out, state=state,
+            diagnostics=_diff_diagnostics(state.diagnostics, before).summary(self.exchange))
 
     def reset_diagnostics(self, state: NRPTState) -> NRPTState:
         B, K, _ = state.shape
@@ -301,10 +326,12 @@ class NRPT:
                     betas=self.betas.cpu())
 
     def checkpoint(self, state: NRPTState) -> dict:
-        return dict(version=1, config=self.config(), state=state.to_dict(),
+        return dict(version=2, config=self.config(), state=state.to_dict(),
                     rng=self.rng.get_state())
 
     def restore(self, ckpt: dict) -> NRPTState:
+        if ckpt.get("version") != 2:
+            raise ValueError(f"unsupported checkpoint version {ckpt.get('version')!r}")
         cfg, mine = ckpt["config"], self.config()
         for k in ("K", "B", "L", "exchange", "dtype", "explorer"):
             if cfg[k] != mine[k]:
@@ -327,6 +354,7 @@ def _diff_diagnostics(after: Diagnostics, before: Diagnostics) -> Diagnostics:
         local_accepts=after.local_accepts - before.local_accepts,
         nonfinite_local=after.nonfinite_local - before.nonfinite_local,
         nonfinite_exchange=after.nonfinite_exchange - before.nonfinite_exchange,
+        nonfinite_reference=after.nonfinite_reference - before.nonfinite_reference,
         trip_state=after.trip_state,
         round_trips=after.round_trips - before.round_trips,
     )
