@@ -138,3 +138,10 @@ def test_schedule_only_and_local_only_flags():
     st, _ = s.warmup(s.initialize(), 400, adapt_local=True)
     assert torch.equal(st.betas, torch.linspace(0, 1, 6, dtype=F64))
     assert not torch.equal(st.step_size, st0.step_size)
+
+
+@pytest.mark.parametrize("kw", [dict(first_round=0), dict(discard_frac=1.0), dict(rm_kappa=0.4),
+                                dict(min_step=0.0), dict(damping=1.0), dict(target_accept=1.2)])
+def test_config_validation(kw):
+    with pytest.raises(ValueError):
+        AdaptationConfig(**kw)

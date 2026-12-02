@@ -12,6 +12,8 @@ Conventions enforced here:
 
 from __future__ import annotations
 
+import math
+
 from typing import Callable, Optional
 
 import torch
@@ -110,16 +112,25 @@ class DiagNormalReference:
             raise ShapeError("loc/scale must broadcast to shape (D,)")
         if not (scale > 0).all():
             raise ValueError("scale must be positive")
-        self.loc, self.scale = loc, scale
+        self.loc, self.scale = loc.detach(), scale.detach()
         self.dim = loc.shape[0]
+        self._cache: dict = {}
+
+    def _params(self, device, dtype):
+        key = (torch.device(device), dtype)
+        if key not in self._cache:  # avoid a host->device copy on every call
+            loc = self.loc.to(device=device, dtype=dtype)
+            scale = self.scale.to(device=device, dtype=dtype)
+            const = -(self.scale.double().log().sum() + 0.5 * self.dim * math.log(2 * math.pi))
+            self._cache[key] = (loc, scale, float(const))
+        return self._cache[key]
 
     def log_prob(self, x: Tensor) -> Tensor:
-        loc = self.loc.to(x)
-        scale = self.scale.to(x)
+        loc, scale, const = self._params(x.device, x.dtype)
         z = (x - loc) / scale
-        return (-0.5 * z.pow(2) - torch.log(scale)).sum(-1) - 0.5 * self.dim * torch.log(
-            torch.tensor(2 * torch.pi, dtype=x.dtype, device=x.device))
+        return -0.5 * z.pow(2).sum(-1) + const
 
     def sample(self, n: int, *, generator, device, dtype) -> Tensor:
+        loc, scale, _ = self._params(device, dtype)
         z = torch.randn(n, self.dim, generator=generator, device=device, dtype=dtype)
-        return self.loc.to(device=device, dtype=dtype) + self.scale.to(device=device, dtype=dtype) * z
+        return loc + scale * z

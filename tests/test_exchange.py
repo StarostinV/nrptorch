@@ -161,3 +161,34 @@ def test_round_trips_random_sequences_match_scalar():
                 seqs[b].append((int(rid[b, 0]), int(rid[b, -1])))
         for b in range(B):
             assert int(trips[b]) == scalar_round_trips(seqs[b], K)
+
+
+def test_masked_kernel_per_ladder_parity_matches_deo():
+    from nrptorch.exchange import masked_exchange_kernel
+    gen = torch.Generator().manual_seed(9)
+    for K in (2, 3, 6, 7):
+        B = 40
+        betas, lq, sc = _random_case(B, K, gen)
+        parity = torch.randint(2, (B,), generator=gen)
+        log_u = torch.log(torch.rand(B, K - 1, generator=gen, dtype=F64))
+        perm, acc, log_alpha, _, active = masked_exchange_kernel(betas, sc, log_u, parity)
+        for p in (0, 1):
+            rows = parity == p
+            lo = pair_lower_indices(K, p)
+            perm_d, acc_d, la_d, _ = deo_kernel(betas, sc[rows], log_u[rows][:, lo], lo)
+            assert torch.equal(perm[rows], perm_d)
+            assert torch.equal(acc[rows][:, lo], acc_d)
+            assert not acc[rows][:, [i for i in range(K - 1) if i % 2 != p]].any()
+        assert (active.sum(1) == torch.tensor([pair_lower_indices(K, int(p)).numel() for p in parity])).all()
+
+
+def test_reversible_ladders_use_independent_parities():
+    import sys
+    sys.path.insert(0, str(__import__("pathlib").Path(__file__).parent))
+    from conftest import GaussianModel
+    from nrptorch import NRPT, RandomWalkMH
+    s = NRPT(GaussianModel().path(), RandomWalkMH(0.5), n_temperatures=4, n_ladders=64,
+             exchange="reversible", dtype=F64)
+    rand = s.draw_randomness(s.initialize())
+    assert isinstance(rand.parity, torch.Tensor) and rand.parity.shape == (64,)
+    assert 0 < int(rand.parity.sum()) < 64

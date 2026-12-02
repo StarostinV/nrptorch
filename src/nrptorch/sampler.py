@@ -4,8 +4,8 @@ One sweep = (exact reference refresh at slot 0 + L local steps at slots 1..K-1)
 followed by one exchange at the current parity. One cycle = two sweeps. Under
 ``exchange="deo"`` parity alternates deterministically and persists across
 chunk boundaries, warmup and checkpoint/resume. ``exchange="reversible"`` is
-the randomized-parity baseline (independent fair coin per sweep) with the
-identical local kernel.
+the randomized-parity baseline (independent fair coin per ladder and sweep,
+so ladders stay independent) with the identical local kernel.
 
 The per-sweep transition is split into ``draw_randomness`` (all random draws)
 and the pure ``sweep_kernel`` (deterministic given the draws), so the kernel
@@ -20,7 +20,8 @@ from typing import Any, Optional, Sequence
 import torch
 from torch import Tensor
 
-from .exchange import deo_kernel, pair_lower_indices, permute_slots, update_round_trips
+from .exchange import (deo_kernel, masked_exchange_kernel, pair_lower_indices, permute_slots,
+                       update_round_trips)
 from .paths import GeometricPath, ShapeError
 from .state import Diagnostics, NRPTState
 
@@ -38,17 +39,16 @@ def _splitmix64(x: int) -> int:
 
 
 class RNGStreams:
-    """Separate generators for initialization, reference refresh, local
-    proposals, exchanges (device) and the randomized-parity baseline (CPU)."""
+    """Separate device generators for initialization, reference refresh, local
+    proposals and exchanges (incl. the randomized-parity coins)."""
 
-    NAMES = ("init", "reference", "local", "exchange", "parity")
+    NAMES = ("init", "reference", "local", "exchange")
 
     def __init__(self, seed: int, device):
         self.seed = seed
         self.gens = {}
         for i, name in enumerate(self.NAMES):
-            dev = "cpu" if name == "parity" else device
-            g = torch.Generator(device=dev)
+            g = torch.Generator(device=device)
             g.manual_seed(_splitmix64(seed * 8 + i))
             self.gens[name] = g
 
@@ -65,10 +65,10 @@ class RNGStreams:
 
 @dataclass(frozen=True)
 class SweepRandomness:
-    parity: int
+    parity: Any  # int (DEO, shared) or (B,) int64 tensor (randomized parity, per ladder)
     x_ref: Tensor  # (B,D) exact reference draws for slot 0
     local: tuple  # L explorer-specific random tuples for the (B*(K-1)) explored rows
-    log_u_exchange: Tensor  # (B,P)
+    log_u_exchange: Tensor  # (B,P) for int parity, (B,K-1) for per-ladder parity
 
 
 @dataclass(frozen=True)
@@ -83,8 +83,9 @@ def sweep_kernel(path: GeometricPath, explorer, state: NRPTState, rand: SweepRan
                  pairs: Optional[Sequence[Tensor]] = None) -> NRPTState:
     """Deterministic sweep given its randomness.
 
-    Returns the new state with ``parity = 1 - rand.parity`` (the next DEO
-    parity); the randomized-parity baseline ignores this field.
+    With an int parity (DEO) the returned state has ``parity = 1 - rand.parity``
+    (the next DEO parity). With a per-ladder parity tensor (randomized-parity
+    baseline) the state's parity field is returned unchanged.
     """
     B, K, D = state.shape
     dg = state.diagnostics
@@ -114,26 +115,37 @@ def sweep_kernel(path: GeometricPath, explorer, state: NRPTState, rand: SweepRan
     x = torch.cat([rand.x_ref[:, None], xs.view(B, K - 1, D)], 1)
     log_q = torch.cat([lq_r[:, None], lq.view(B, K - 1)], 1)
     score = torch.cat([s_r[:, None], sc.view(B, K - 1)], 1)
-    # 3. exchange at the given parity
-    lo = pairs[rand.parity] if pairs is not None else pair_lower_indices(K, rand.parity, x.device)
-    perm, accept, log_alpha, bad_x = deo_kernel(state.betas, score, rand.log_u_exchange, lo)
+    # 3. exchange
+    fd = dg.edge_accept_prob_sum.dtype
+    if isinstance(rand.parity, Tensor):
+        perm, accept, log_alpha, bad_x, active = masked_exchange_kernel(
+            state.betas, score, rand.log_u_exchange, rand.parity)
+        lo = torch.arange(K - 1, device=x.device, dtype=torch.int64)
+        n_att = active.sum(0)
+        next_parity = state.parity
+    else:
+        lo = pairs[rand.parity] if pairs is not None else pair_lower_indices(K, rand.parity, x.device)
+        perm, accept, log_alpha, bad_x = deo_kernel(state.betas, score, rand.log_u_exchange, lo)
+        n_att = torch.full_like(lo, B)
+        active = None
+        next_parity = 1 - rand.parity
+    alpha = torch.exp(log_alpha.to(fd))
+    rej = -torch.expm1(log_alpha.to(fd))
+    if active is not None:
+        rej = rej * active
     x = permute_slots(x, perm)
     log_q = permute_slots(log_q, perm)
     score = permute_slots(score, perm)
     rid = permute_slots(state.replica_id, perm)
     trip_state, round_trips = update_round_trips(dg.trip_state, dg.round_trips, rid)
-    fd = dg.edge_accept_prob_sum.dtype
     zero_local = torch.zeros(1, dtype=torch.int64, device=x.device)
     dg = replace(
         dg,
         n_sweeps=dg.n_sweeps + 1,
-        edge_attempts=dg.edge_attempts.index_add(
-            0, lo, torch.full_like(lo, B)),
+        edge_attempts=dg.edge_attempts.index_add(0, lo, n_att),
         edge_accepts=dg.edge_accepts.index_add(0, lo, accept.sum(0)),
-        edge_accept_prob_sum=dg.edge_accept_prob_sum.index_add(
-            0, lo, torch.exp(log_alpha.to(fd)).sum(0)),
-        edge_rejection_sum=dg.edge_rejection_sum.index_add(
-            0, lo, (-torch.expm1(log_alpha.to(fd))).sum(0)),
+        edge_accept_prob_sum=dg.edge_accept_prob_sum.index_add(0, lo, alpha.sum(0)),
+        edge_rejection_sum=dg.edge_rejection_sum.index_add(0, lo, rej.sum(0)),
         local_attempts=dg.local_attempts + torch.cat(
             [zero_local, torch.full((K - 1,), B * L, dtype=torch.int64, device=x.device)]),
         local_accepts=dg.local_accepts + torch.cat([zero_local, n_acc]),
@@ -144,7 +156,7 @@ def sweep_kernel(path: GeometricPath, explorer, state: NRPTState, rand: SweepRan
         round_trips=round_trips,
     )
     return replace(state, x=x, log_q=log_q, score=score, replica_id=rid,
-                   parity=1 - rand.parity, sweep_index=state.sweep_index + 1, diagnostics=dg)
+                   parity=next_parity, sweep_index=state.sweep_index + 1, diagnostics=dg)
 
 
 class NRPT:
@@ -247,28 +259,26 @@ class NRPT:
     @torch.no_grad()
     def draw_randomness(self, state: NRPTState) -> SweepRandomness:
         B, K, D = state.shape
-        if self.exchange == "deo":
-            parity = state.parity
-        else:
-            parity = int(torch.randint(2, (1,), generator=self.rng["parity"]))
         x_ref = self.path.sample_reference(B, generator=self.rng["reference"],
                                            device=self.device, dtype=self.dtype)
         if x_ref.shape[1] != D:
             raise ShapeError("sample_reference dimension changed")
         local = tuple(self.explorer.draw(B * (K - 1), D, self.rng["local"], self.device, self.dtype)
                       for _ in range(self.L))
-        P = self.pairs[parity].numel()
-        log_u = torch.log(torch.rand(B, P, generator=self.rng["exchange"],
-                                     device=self.device, dtype=self.dtype))
+        gx = self.rng["exchange"]
+        if self.exchange == "deo":
+            parity = state.parity
+            P = self.pairs[parity].numel()
+        else:  # independent fair coin per ladder and sweep
+            parity = torch.randint(2, (B,), generator=gx, device=self.device)
+            P = K - 1
+        log_u = torch.log(torch.rand(B, P, generator=gx, device=self.device, dtype=self.dtype))
         return SweepRandomness(parity=parity, x_ref=x_ref, local=local, log_u_exchange=log_u)
 
     @torch.no_grad()
     def sweep(self, state: NRPTState) -> NRPTState:
         rand = self.draw_randomness(state)
-        new = sweep_kernel(self.path, self.explorer, state, rand, self.pairs)
-        if self.exchange == "reversible":
-            new = replace(new, parity=state.parity)
-        return new
+        return sweep_kernel(self.path, self.explorer, state, rand, self.pairs)
 
     def _check_nonfinite(self, state: NRPTState) -> None:
         if self.nonfinite == "raise":
@@ -340,11 +350,11 @@ class NRPT:
                     betas=self.betas.cpu())
 
     def checkpoint(self, state: NRPTState) -> dict:
-        return dict(version=2, config=self.config(), state=state.to_dict(),
+        return dict(version=3, config=self.config(), state=state.to_dict(),
                     rng=self.rng.get_state())
 
     def restore(self, ckpt: dict) -> NRPTState:
-        if ckpt.get("version") != 2:
+        if ckpt.get("version") != 3:
             raise ValueError(f"unsupported checkpoint version {ckpt.get('version')!r}")
         cfg, mine = ckpt["config"], self.config()
         for k in ("K", "B", "L", "exchange", "dtype", "explorer"):

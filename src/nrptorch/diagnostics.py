@@ -11,7 +11,9 @@ Definitions follow Vehtari, Gelman, Simpson, Carpenter, Buerkner (2021),
 * ess_bulk: ess on rank-normalized split chains;
 * ess_tail: min ESS of the 5% and 95% quantile indicators;
 * constant input gives NaN (arviz returns the draw count; a mode indicator
-  that never switches must not report full ESS).
+  that never switches must not report full ESS); frozen chains that disagree
+  give R-hat = inf; NaN/inf draws raise ValueError (arviz returns NaN).
+  Aggregate with NaN-propagating min/max so invalid coordinates surface.
 Matches arviz-stats 1.x to floating precision on non-constant input.
 * rhat: max of rank-normalized split R-hat on the draws and on |x - median|.
 """
@@ -30,6 +32,8 @@ def _np(x) -> np.ndarray:
     x = np.asarray(x, dtype=np.float64)
     if x.ndim != 2:
         raise ValueError(f"expected (S, C) draws, got shape {x.shape}")
+    if not np.isfinite(x).all():
+        raise ValueError("draws contain NaN/inf; diagnostics are undefined")
     return x
 
 
@@ -125,8 +129,8 @@ def _rhat(x: np.ndarray) -> float:
     S, C = x.shape
     between = S * x.mean(0).var(ddof=1)
     within = x.var(0, ddof=1).mean()
-    if within <= 0:
-        return float("nan")
+    if within <= 1e-12 * (between + within):  # every chain frozen (up to rounding)
+        return float("inf") if between > 0 else float("nan")
     return float(math.sqrt((between / within + S - 1) / S))
 
 

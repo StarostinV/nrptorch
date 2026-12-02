@@ -71,3 +71,30 @@ def update_round_trips(trip_state: Tensor, round_trips: Tensor, replica_id: Tens
     s_tgt = trip_state.gather(1, tgt)
     trip_state = trip_state.scatter(1, tgt, torch.where(s_tgt == 1, torch.full_like(s_tgt, 2), s_tgt))
     return trip_state, round_trips
+
+
+def masked_exchange_kernel(betas: Tensor, score: Tensor, log_u: Tensor, parity: Tensor):
+    """Exchange with an independent parity per ladder (randomized-parity baseline).
+
+    parity (B,) int64 in {0, 1}; log_u (B, K-1), one uniform per edge (only
+    edges of the ladder's parity are used). Edges of one parity are disjoint,
+    so the accepted transpositions commute.
+    Returns perm (B,K), accept (B,K-1), log_alpha (B,K-1) (-inf off-parity),
+    nonfinite (B,K-1), active (B,K-1).
+    """
+    B, K = score.shape
+    if log_u.shape != (B, K - 1) or parity.shape != (B,):
+        raise ValueError("masked exchange expects log_u (B, K-1) and parity (B,)")
+    lo = torch.arange(K - 1, device=score.device, dtype=torch.int64)
+    active = (lo[None, :] % 2) == parity[:, None]
+    dbeta = (betas[1:] - betas[:-1]).to(score.dtype)
+    log_a = dbeta * (score[:, :-1] - score[:, 1:])
+    bad = torch.isnan(log_a) | (log_a == float("inf"))
+    log_a = torch.where(bad | ~active, torch.full_like(log_a, float("-inf")), log_a)
+    log_alpha = log_a.clamp(max=0.0)
+    accept = active & (log_u < log_alpha)
+    perm = torch.arange(K, device=score.device, dtype=torch.int64).expand(B, K).clone()
+    # disjoint edges: slot k takes k+1 if edge k swaps, slot k+1 takes k
+    perm[:, :-1] = torch.where(accept, lo + 1, perm[:, :-1])
+    perm[:, 1:] = torch.where(accept, lo, perm[:, 1:])
+    return perm, accept, log_alpha, bad & active, active

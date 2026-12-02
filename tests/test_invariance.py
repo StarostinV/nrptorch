@@ -17,10 +17,11 @@ def _sampler(model, K, B, L=1, exchange="deo", seed=0, step=0.6, device="cpu"):
                 n_local_steps=L, exchange=exchange, device=device, dtype=F64, seed=seed)
 
 
-@pytest.mark.parametrize("K,L,n_sweeps", [(6, 1, 4), (5, 3, 3), (2, 1, 3)])
-def test_product_law_preserved(gauss, K, L, n_sweeps):
+@pytest.mark.parametrize("K,L,n_sweeps,exchange", [(6, 1, 4, "deo"), (5, 3, 3, "deo"),
+                                                   (2, 1, 3, "deo"), (6, 1, 4, "reversible")])
+def test_product_law_preserved(gauss, K, L, n_sweeps, exchange):
     B = 40000
-    s = _sampler(gauss, K, B, L=L, seed=11)
+    s = _sampler(gauss, K, B, L=L, seed=11, exchange=exchange)
     x0 = gauss.exact_draws(s.betas, B, torch.Generator().manual_seed(7))
     st = s.initialize(x0)
     for _ in range(n_sweeps):
@@ -65,10 +66,11 @@ def test_caches_consistent_with_positions(gauss):
     assert torch.equal(st.betas, s.betas)
 
 
-@pytest.mark.parametrize("K,L", [(2, 1), (5, 2), (6, 0)])
-def test_vectorized_sweep_matches_scalar_reference(gauss, K, L):
+@pytest.mark.parametrize("K,L,exchange", [(2, 1, "deo"), (5, 2, "deo"), (6, 0, "deo"),
+                                          (2, 1, "reversible"), (7, 1, "reversible")])
+def test_vectorized_sweep_matches_scalar_reference(gauss, K, L, exchange):
     B = 5
-    s = _sampler(gauss, K, B, L=L, seed=21)
+    s = _sampler(gauss, K, B, L=L, seed=21, exchange=exchange)
     st = s.initialize()
     g = torch.Generator().manual_seed(4)
     st = st.replace(precond_diag=0.2 + torch.rand(K, gauss.D, generator=g, dtype=F64) * 3,
@@ -79,5 +81,5 @@ def test_vectorized_sweep_matches_scalar_reference(gauss, K, L):
         new = sweep_kernel(s.path, s.explorer, st, rand, s.pairs)
         for a, b in zip((new.x, new.log_q, new.score, new.replica_id), ref):
             torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
-        assert new.parity == 1 - st.parity
+        assert new.parity == (1 - st.parity if exchange == "deo" else st.parity)
         st = new

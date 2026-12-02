@@ -1,8 +1,11 @@
-"""Benchmark targets with exact samplers (ground truth by 10^6 exact draws).
+"""Benchmark targets with exact samplers and analytic ground truth.
 
 Every target: normalized log density ``log_prob`` (N, D) -> (N,), a diagonal
-normal reference scale, an exact sampler, and optionally a mode indicator
-(1 = the "negative" mode) with its exact weight.
+normal reference scale, an exact sampler (used for missed-mode
+initialization and truth cross-checks), analytic per-coordinate mean and sd,
+and optionally a mode indicator (True = the minority/"negative" region) with
+its analytic probability. The double well's truth is by quadrature on a
+4e5-point grid (accurate to ~1e-8).
 """
 
 from __future__ import annotations
@@ -28,13 +31,15 @@ class Target:
     family: str = ""
     truth: dict = field(default_factory=dict)
 
-    def compute_truth(self, n=1_000_000, seed=12345):
+    def check_truth(self, n=1_000_000, seed=12345):
+        """Exact-sample moments minus analytic truth, in units of their MC standard error."""
         g = torch.Generator().manual_seed(seed)
         x = self.exact_sample(n, g)
-        self.truth = dict(mean=x.mean(0), sd=x.std(0), n_exact=n)
+        z = {"mean": ((x.mean(0) - self.truth["mean"]) / (self.truth["sd"] / math.sqrt(n))).abs().max()}
         if self.indicator is not None:
-            self.truth["w_ind"] = float(self.indicator(x).double().mean())
-        return self
+            w = self.truth["w_ind"]
+            z["w_ind"] = abs(float(self.indicator(x).double().mean()) - w) / math.sqrt(w * (1 - w) / n)
+        return {k: float(v) for k, v in z.items()}
 
 
 def _gauss_logpdf(x, mean, sd):
@@ -48,7 +53,8 @@ def gauss_iso(D, mu=2.0, s=0.2, ref=3.0):
     def sample(n, g):
         return mu + s * torch.randn(n, D, generator=g, dtype=F64)
     return Target(f"gauss_iso_{D}", D, log_prob, torch.full((D,), ref, dtype=F64), sample,
-                  family="gaussian")
+                  family="gaussian", truth=dict(mean=torch.full((D,), mu, dtype=F64),
+                                                sd=torch.full((D,), s, dtype=F64)))
 
 
 def gauss_corr(D, rho=0.95, s=0.5, ref=3.0):
@@ -59,14 +65,19 @@ def gauss_corr(D, rho=0.95, s=0.5, ref=3.0):
     logdet = 2 * L.diagonal().log().sum()
     const = float(-0.5 * logdet - 0.5 * D * LOG2PI)
 
+    cache = {}
+
     def log_prob(x):
-        P = prec.to(x)
-        return -0.5 * ((x @ P) * x).sum(-1) + const
+        key = (x.device, x.dtype)
+        if key not in cache:
+            cache[key] = prec.to(x)
+        return -0.5 * ((x @ cache[key]) * x).sum(-1) + const
 
     def sample(n, g):
         return torch.randn(n, D, generator=g, dtype=F64) @ L.T
     return Target(f"gauss_corr_{D}", D, log_prob, torch.full((D,), ref, dtype=F64), sample,
-                  family="gaussian")
+                  family="gaussian", truth=dict(mean=torch.zeros(D, dtype=F64),
+                                                sd=torch.full((D,), s, dtype=F64)))
 
 
 def _mixture(name, D, weights, means, sds, ref):
@@ -85,8 +96,15 @@ def _mixture(name, D, weights, means, sds, ref):
 
     def indicator(x):
         return x.mean(-1) < 0
+    mean = sum(w * m for w, m in zip(weights, means))
+    var = sum(w * (s ** 2 + m ** 2) for w, m, s in zip(weights, means, sds)) - mean ** 2
+    # per component, mean(x) ~ N(m, s^2 / D)
+    w_ind = sum(w * 0.5 * math.erfc(m * math.sqrt(D) / s / math.sqrt(2))
+                for w, m, s in zip(weights, means, sds))
+    truth = dict(mean=torch.full((D,), mean, dtype=F64), sd=torch.full((D,), math.sqrt(var), dtype=F64),
+                 w_ind=w_ind)
     return Target(name, D, log_prob, torch.full((D,), ref, dtype=F64), sample, indicator,
-                  family="multimodal")
+                  family="multimodal", truth=truth)
 
 
 def mixture_sep(D, sep=2.5, sd=0.5, w_neg=0.3, ref=4.0):
@@ -112,7 +130,10 @@ def funnel(D, scale_v=3.0):
         v = scale_v * torch.randn(n, 1, generator=g, dtype=F64)
         return torch.cat([v, torch.exp(v / 2) * torch.randn(n, D - 1, generator=g, dtype=F64)], 1)
     ref = torch.cat([torch.tensor([scale_v]), torch.full((D - 1,), 10.0)]).to(F64)
-    return Target(f"funnel_{D}", D, log_prob, ref, sample, family="funnel")
+    # Var x_i = E[e^v] = exp(scale_v^2 / 2)
+    sd = torch.cat([torch.tensor([scale_v]), torch.full((D - 1,), math.exp(scale_v ** 2 / 4))]).to(F64)
+    return Target(f"funnel_{D}", D, log_prob, ref, sample, family="funnel",
+                  truth=dict(mean=torch.zeros(D, dtype=F64), sd=sd))
 
 
 def double_well(D, h=6.0, tilt=0.5, sd_rest=1.0, ref=2.0):
@@ -120,9 +141,17 @@ def double_well(D, h=6.0, tilt=0.5, sd_rest=1.0, ref=2.0):
     grid = torch.linspace(-3.5, 3.5, 400_001, dtype=F64)
     lu = -h * (grid ** 2 - 1) ** 2 + tilt * grid
     dx = float(grid[1] - grid[0])
-    logZ = float(torch.logsumexp(lu, 0)) + math.log(dx)
-    cdf = torch.cumsum(torch.exp(lu - logZ) * dx, 0)
+    # trapezoid quadrature throughout: density, CDF (piecewise linear) and moments agree
+    m = float(lu.max())
+    pu = torch.exp(lu - m)
+    Zt = float(torch.trapezoid(pu, dx=dx))
+    logZ = m + math.log(Zt)
+    dens = pu / Zt
+    cdf = torch.cat([torch.zeros(1, dtype=F64), torch.cumsum((dens[1:] + dens[:-1]) * dx / 2, 0)])
     cdf = cdf / cdf[-1]
+    m1 = float(torch.trapezoid(dens * grid, dx=dx))
+    sd1 = math.sqrt(float(torch.trapezoid(dens * grid ** 2, dx=dx)) - m1 ** 2)
+    w_neg = float(cdf[grid.numel() // 2])  # grid is symmetric: midpoint is x = 0
 
     def log_prob(x):
         x1 = x[:, 0]
@@ -139,8 +168,11 @@ def double_well(D, h=6.0, tilt=0.5, sd_rest=1.0, ref=2.0):
 
     def indicator(x):
         return x[..., 0] < 0
+    truth = dict(mean=torch.cat([torch.tensor([m1]), torch.zeros(D - 1)]).to(F64),
+                 sd=torch.cat([torch.tensor([sd1]), torch.full((D - 1,), sd_rest)]).to(F64),
+                 w_ind=w_neg)
     return Target(f"double_well_{D}", D, log_prob, torch.full((D,), ref, dtype=F64), sample,
-                  indicator, family="multimodal")
+                  indicator, family="multimodal", truth=truth)
 
 
 SUITE = {
@@ -161,5 +193,5 @@ _CACHE: dict = {}
 
 def get(name: str) -> Target:
     if name not in _CACHE:
-        _CACHE[name] = SUITE[name]().compute_truth()
+        _CACHE[name] = SUITE[name]()
     return _CACHE[name]

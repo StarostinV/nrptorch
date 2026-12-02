@@ -48,3 +48,12 @@ def test_ar1_ess_close_to_theory():
     x = ar1(S, C, phi, 7)
     theory = S * C * (1 - phi) / (1 + phi)
     assert dg.ess_mean(x) == pytest.approx(theory, rel=0.1)
+
+
+def test_nonfinite_rejected_and_frozen_chains_flagged():
+    x = ar1(200, 4, 0.5, 9)
+    x[3, 1] = np.nan
+    with pytest.raises(ValueError):
+        dg.ess_bulk(x)
+    frozen = np.repeat(np.array([[0.0, 0.0, 1.0, 1.0]]), 100, 0)
+    assert dg.rhat(frozen) == np.inf

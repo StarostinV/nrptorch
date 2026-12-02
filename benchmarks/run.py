@@ -8,7 +8,22 @@ Methods (same random-walk kernel and the same warmup adaptation everywhere):
         step size + diagonal preconditioner adapted with the same round scheme
 
 Budget: identical warmup and production sweep counts, hence identical target
-evaluation counts across methods. Wall time is CUDA-synchronized.
+evaluation counts across methods at L = 1 (evals_total includes the B*K
+initialization evaluations). Wall time is CUDA-synchronized on the selected
+device: t_warmup = initialization + adaptive warmup; t_sample = production
+sweeps incl. output storage and the diagnostic summary. Ground truth, metric
+computation and setup are excluded, so t_warmup + t_sample is sampler time,
+not campaign time.
+
+Initialization: "reference" (overdispersed draws from the reference, every
+slot / chain) or "missed" (every slot / chain starts at exact draws from the
+majority mode only; multimodal targets) per spec 11.
+
+Caveats: chains share warmup-adapted parameters (pooled adaptation), so
+between-chain standard errors condition on the tuning; seeds replicate it.
+w_se measures between-chain spread only: chains all trapped in one wrong mode
+give w_se = 0, so read it with w_err, ind_ess and rhat. frac_switch counts
+chains with at least one draw in each mode region, not transition rates.
 
 Metrics on production cold draws (S, C, D), chains = independent ladders
 (or independent RWM chains):
@@ -47,7 +62,7 @@ MAX_COORDS = 16
 
 def sync(device):
     if torch.device(device).type == "cuda":
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(torch.device(device))
 
 
 def make_path(t: T.Target):
@@ -57,10 +72,11 @@ def make_path(t: T.Target):
 
 def provenance(device):
     try:
+        root = Path(__file__).resolve().parent.parent
         commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"],
-                                         cwd=Path(__file__).parent, text=True).strip()
+                                         cwd=root, text=True).strip()
         dirty = bool(subprocess.check_output(["git", "status", "--porcelain", "--", "src", "benchmarks"],
-                                             cwd=Path(__file__).parent, text=True).strip())
+                                             cwd=root, text=True).strip())
     except Exception:
         commit, dirty = "unknown", True
     dev = torch.device(device)
@@ -70,13 +86,24 @@ def provenance(device):
 
 
 # ------------------------------------------------------------------ methods
-def run_pt(t, K, B, exchange, warmup, n, seed, device, dtype, L=1):
+def missed_mode_init(t, n, seed, device, dtype):
+    """n exact draws from the majority mode only (indicator False)."""
+    g = torch.Generator().manual_seed(10_000 + seed)
+    out = []
+    while sum(o.shape[0] for o in out) < n:
+        x = t.exact_sample(4 * n, g)
+        out.append(x[~t.indicator(x)])
+    return torch.cat(out)[:n].to(device=device, dtype=dtype)
+
+
+def run_pt(t, K, B, exchange, warmup, n, seed, device, dtype, L=1, init="reference"):
     path = make_path(t)
     s = NRPT(path, RandomWalkMH(2.38 / math.sqrt(t.D)), n_temperatures=K, n_ladders=B,
              n_local_steps=L, exchange=exchange, device=device, dtype=dtype, seed=seed)
+    x0 = missed_mode_init(t, B * K, seed, device, dtype).view(B, K, t.D) if init == "missed" else None
     sync(device)
     t0 = time.perf_counter()
-    st = s.initialize()
+    st = s.initialize(x0)
     st, winfo = s.warmup(st, warmup, adaptation=AdaptationConfig())
     sync(device)
     t1 = time.perf_counter()
@@ -91,7 +118,9 @@ def run_pt(t, K, B, exchange, warmup, n, seed, device, dtype, L=1):
         edge_rej_max=float(np.nanmax(d["edge_rejection"].numpy())),
         local_acc_min=float(np.nanmin(d["local_accept_rate"].numpy())),
         local_acc_max=float(np.nanmax(d["local_accept_rate"].numpy())),
-        nonfinite=d["nonfinite_local"] + d["nonfinite_exchange"] + d["nonfinite_reference"],
+        nonfinite_sample=d["nonfinite_local"] + d["nonfinite_exchange"] + d["nonfinite_reference"],
+        nonfinite_warmup=sum(winfo["cumulative"][k] for k in
+                             ("nonfinite_local", "nonfinite_exchange", "nonfinite_reference")),
         betas=[round(float(b), 6) for b in res.state.betas],
         warmup_barrier=[round(r["barrier"], 4) for r in winfo["rounds"]],
     )
@@ -99,15 +128,18 @@ def run_pt(t, K, B, exchange, warmup, n, seed, device, dtype, L=1):
     return res.samples, t1 - t0, t2 - t1, evals_per_sweep, extra
 
 
-def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig()):
+def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig(), init="reference"):
     """Untempered batched RWM with the same round-based adaptation (no schedule)."""
     path = make_path(t)
     D = t.D
     gen = torch.Generator(device=device).manual_seed(seed)
+    x0 = missed_mode_init(t, C, seed, device, dtype) if init == "missed" else None
     sync(device)
     t0 = time.perf_counter()
+    bad_w = torch.zeros((), device=device, dtype=torch.int64)
+    bad_s = torch.zeros((), device=device, dtype=torch.int64)
     with torch.no_grad():
-        x = path.sample_reference(C, generator=gen, device=device, dtype=dtype)
+        x = x0 if x0 is not None else path.sample_reference(C, generator=gen, device=device, dtype=dtype)
         lq, sc = path.components(x)
         beta = torch.ones(C, device=device, dtype=dtype)
         log_step = torch.tensor(math.log(2.38 / math.sqrt(D)), device=device, dtype=dtype)
@@ -126,16 +158,18 @@ def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig()):
             s2 = torch.zeros(D, device=device, dtype=torch.float64)
             cnt = 0
             for i in range(nr):
-                x, lq, sc, acc, _ = step(x, lq, sc, log_step)
-                gamma = cfg.rm_scale / (i + 1) ** cfg.rm_kappa
-                log_step = (log_step + gamma * (acc.to(dtype).mean() - cfg.target_accept)).clamp(
-                    math.log(cfg.min_step), math.log(cfg.max_step))
+                x, lq, sc, acc, bad = step(x, lq, sc, log_step)
+                bad_w += bad.sum()
+                if cfg.adapt_step_size:
+                    gamma = cfg.rm_scale / (i + 1) ** cfg.rm_kappa
+                    log_step = (log_step + gamma * (acc.to(dtype).mean() - cfg.target_accept)).clamp(
+                        math.log(cfg.min_step), math.log(cfg.max_step))
                 if i >= nd:
                     xd = x.double()
                     s1 += xd.sum(0)
                     s2 += (xd * xd).sum(0)
                     cnt += C
-            if not last and cnt > 1:
+            if not last and cnt > 1 and cfg.adapt_precond:
                 mean = s1 / cnt
                 var = (s2 / cnt - mean ** 2).clamp(min=0) * cnt / (cnt - 1)
                 w = cnt / (cnt + cfg.precond_prior_n)
@@ -147,12 +181,14 @@ def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig()):
         out = torch.empty(n, C, D, dtype=dtype, device=device)
         nacc = torch.zeros((), device=device, dtype=torch.int64)
         for i in range(n):
-            x, lq, sc, acc, _ = step(x, lq, sc, log_step)
+            x, lq, sc, acc, bad = step(x, lq, sc, log_step)
             nacc += acc.sum()
+            bad_s += bad.sum()
             out[i].copy_(x)
         sync(device)
         t2 = time.perf_counter()
-    extra = dict(local_acc_min=float(nacc) / (n * C), local_acc_max=float(nacc) / (n * C))
+    extra = dict(local_acc_min=float(nacc) / (n * C), local_acc_max=float(nacc) / (n * C),
+                 nonfinite_warmup=int(bad_w), nonfinite_sample=int(bad_s))
     return out, t1 - t0, t2 - t1, C, extra
 
 
@@ -173,8 +209,10 @@ def metrics(samples: torch.Tensor, t: T.Target) -> dict:
     s_hat = x.reshape(-1, D).std(0)
     out = dict(
         S=S, C=C,
-        ess_bulk_min=float(np.nanmin(eb)), ess_tail_min=float(np.nanmin(et)),
-        ess_mean_min=float(np.nanmin(em)), rhat_max=float(np.nanmax(rh)) if C > 1 else None,
+        # NaN-propagating: a frozen/constant coordinate makes the minimum NaN
+        ess_bulk_min=float(np.min(eb)), ess_tail_min=float(np.min(et)),
+        ess_mean_min=float(np.min(em)), rhat_max=float(np.max(rh)) if C > 1 else None,
+        n_invalid_coords=int(sum(not np.isfinite(v) for v in eb + em)),
         mean_err=float(((m_hat - mu).abs() / sd).max()),
         sd_err=float((s_hat / sd - 1).abs().max()),
     )
@@ -194,22 +232,27 @@ def metrics(samples: torch.Tensor, t: T.Target) -> dict:
 def run_one(cfg: dict, device, dtype) -> dict:
     t = T.get(cfg["target"])
     torch.manual_seed(0)
-    if torch.device(device).type == "cuda":
-        torch.cuda.reset_peak_memory_stats()
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(dev)
+    init = cfg.get("init", "reference")
+    if init == "missed" and t.indicator is None:
+        raise ValueError("missed-mode init needs a multimodal target")
     if cfg["method"] in ("nrpt", "rpt"):
         samples, tw, ts, eps, extra = run_pt(
             t, cfg["K"], cfg["B"], "deo" if cfg["method"] == "nrpt" else "reversible",
-            cfg["warmup"], cfg["n"], cfg["seed"], device, dtype)
+            cfg["warmup"], cfg["n"], cfg["seed"], device, dtype, init=init)
     else:
         samples, tw, ts, eps, extra = run_rwm(t, cfg["K"] * cfg["B"], cfg["warmup"], cfg["n"],
-                                              cfg["seed"], device, dtype)
+                                              cfg["seed"], device, dtype, init=init)
     m = metrics(samples, t)
     rec = dict(cfg, D=t.D, family=t.family, device=str(device), dtype=str(dtype),
                t_warmup=tw, t_sample=ts, evals_per_sweep=eps,
-               evals_total=eps * (cfg["warmup"] + cfg["n"]),
-               peak_mem_mb=(torch.cuda.max_memory_allocated() / 2 ** 20
-                            if torch.device(device).type == "cuda" else None),
+               evals_total=cfg["K"] * cfg["B"] + eps * (cfg["warmup"] + cfg["n"]),
+               peak_mem_mb=(torch.cuda.max_memory_allocated(dev) / 2 ** 20
+                            if dev.type == "cuda" else None),
                **m, **extra)
+    rec["valid"] = bool(m["n_invalid_coords"] == 0)
     rec["ess_bulk_per_s"] = m["ess_bulk_min"] / ts
     rec["ess_bulk_per_s_total"] = m["ess_bulk_min"] / (tw + ts)
     rec["ess_bulk_per_Meval"] = m["ess_bulk_min"] / (eps * cfg["n"] / 1e6)
@@ -221,10 +264,12 @@ def run_one(cfg: dict, device, dtype) -> dict:
 # ------------------------------------------------------------------ suites
 def main_suite(seeds=(0, 1, 2), K=32, B=16, warmup=4096, n=8192):
     for target in T.SUITE:
-        for seed in seeds:
-            for method in ("nrpt", "rpt", "rwm"):
-                yield dict(suite="main", target=target, method=method, K=K, B=B,
-                           warmup=warmup, n=n, seed=seed)
+        inits = ["reference"] + (["missed"] if T.get(target).indicator is not None else [])
+        for init in inits:
+            for seed in seeds:
+                for method in ("nrpt", "rpt", "rwm"):
+                    yield dict(suite="main", target=target, method=method, K=K, B=B,
+                               warmup=warmup, n=n, seed=seed, init=init)
 
 
 def allocation_suite(targets=("mix_sep_10", "funnel_10", "gauss_iso_16"),
@@ -233,14 +278,15 @@ def allocation_suite(targets=("mix_sep_10", "funnel_10", "gauss_iso_16"),
         for K in Ks:
             for B in Bs:
                 yield dict(suite="allocation", target=target, method="nrpt", K=K, B=B,
-                           warmup=warmup, n=n, seed=seed)
+                           warmup=warmup, n=n, seed=seed, init="reference")
 
 
 SUITES = {"main": main_suite, "allocation": allocation_suite}
 
 
-def key(c):
-    return (c["suite"], c["target"], c["method"], c["K"], c["B"], c["warmup"], c["n"], c["seed"])
+def key(c, device, dtype, commit):
+    return (c["suite"], c["target"], c["method"], c["K"], c["B"], c["warmup"], c["n"], c["seed"],
+            c.get("init", "reference"), str(device), str(dtype), commit)
 
 
 def main():
@@ -252,34 +298,40 @@ def main():
     args = ap.parse_args()
     dtype = getattr(torch, args.dtype)
     if args.suite == "smoke":
-        cfgs = [dict(suite="smoke", target=tg, method=m, K=8, B=4, warmup=300, n=400, seed=0)
-                for tg in T.SUITE for m in ("nrpt", "rpt", "rwm")]
+        # warmup 512 = rounds [128, 384]: exercises schedule and preconditioner updates
+        cfgs = [dict(suite="smoke", target=tg, method=m, K=8, B=4, warmup=512, n=400, seed=0,
+                     init=init)
+                for tg in T.SUITE for m in ("nrpt", "rpt", "rwm")
+                for init in (["reference", "missed"] if T.get(tg).indicator is not None
+                             else ["reference"])]
     else:
         cfgs = list(SUITES[args.suite]())
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
+    prov = provenance(args.device)
     done = set()
-    if out.exists():
+    if out.exists():  # resume: skip only successful records of the same device/dtype/commit
         for line in out.read_text().splitlines():
             r = json.loads(line)
-            done.add(key(r))
-    prov = provenance(args.device)
+            if r.get("status") == "ok":
+                done.add(key(r, r["device"], r["dtype"], r.get("commit")))
     if prov["dirty"] and args.suite != "smoke":
         print("WARNING: src/ or benchmarks/ has uncommitted changes", flush=True)
     for i, c in enumerate(cfgs):
-        if key(c) in done:
+        if key(c, args.device, dtype, prov["commit"]) in done:
             continue
         t0 = time.time()
         try:
             rec = run_one(c, args.device, dtype)
             rec["status"] = "ok"
         except Exception as e:  # record failures instead of dropping them (spec 11)
-            rec = dict(c, status="error", error=f"{type(e).__name__}: {e}")
+            rec = dict(c, status="error", error=f"{type(e).__name__}: {e}",
+                       device=args.device, dtype=str(dtype))
         rec.update(prov)
         with out.open("a") as f:
             f.write(json.dumps(rec, default=float) + "\n")
         print(f"[{i + 1}/{len(cfgs)}] {c['target']} {c['method']} K={c['K']} B={c['B']} "
-              f"seed={c['seed']} -> {rec['status']} "
+              f"init={c.get('init')} seed={c['seed']} -> {rec['status']} "
               f"ess_bulk={rec.get('ess_bulk_min', float('nan')):.0f} "
               f"t={time.time() - t0:.1f}s", flush=True)
 

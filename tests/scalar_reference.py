@@ -49,14 +49,17 @@ def scalar_sweep(path, state, rand):
                     lq[b, k] = qy[0]
                     sc[b, k] = sy[0]
     # exchange
-    lows = list(range(rand.parity, K - 1, 2))
+    per_ladder = isinstance(rand.parity, torch.Tensor)
     for b in range(B):
+        par = int(rand.parity[b]) if per_ladder else rand.parity
+        lows = list(range(par, K - 1, 2))
         for p, i in enumerate(lows):
+            u_col = i if per_ladder else p
             j = i + 1
             a = (betas[j] - betas[i]) * (float(sc[b, i]) - float(sc[b, j]))
             if math.isnan(a) or a == math.inf:
                 continue
-            if float(rand.log_u_exchange[b, p]) < min(0.0, a):
+            if float(rand.log_u_exchange[b, u_col]) < min(0.0, a):
                 for t in (x, lq, sc, rid):
                     tmp = t[b, i].clone()
                     t[b, i] = t[b, j]

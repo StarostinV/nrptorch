@@ -57,6 +57,21 @@ class AdaptationConfig:
     precond_floor: float = 1e-3
     precond_prior_n: float = 5.0  # Stan-style shrinkage weight toward precond_floor
 
+    def __post_init__(self):
+        checks = [
+            (self.first_round >= 1, "first_round >= 1"),
+            (0 <= self.discard_frac < 1, "0 <= discard_frac < 1"),
+            (0 < self.target_accept < 1, "0 < target_accept < 1"),
+            (self.rm_scale > 0 and 0.5 < self.rm_kappa <= 1, "rm_scale > 0, 0.5 < rm_kappa <= 1"),
+            (0 < self.min_step < self.max_step, "0 < min_step < max_step"),
+            (self.barrier_floor >= 0 and self.min_spacing > 0, "barrier_floor >= 0, min_spacing > 0"),
+            (0 <= self.damping < 1, "0 <= damping < 1"),
+            (self.precond_floor > 0 and self.precond_prior_n >= 0, "precond_floor > 0, prior_n >= 0"),
+        ]
+        for ok, msg in checks:
+            if not ok:
+                raise ValueError(f"AdaptationConfig: need {msg}")
+
     def round_lengths(self, n_sweeps: int) -> list[int]:
         if n_sweeps <= 0:
             return []
@@ -167,8 +182,10 @@ def adaptive_warmup(sampler, state: NRPTState, n_sweeps: int, cfg: AdaptationCon
                 new = schedule_from_barrier(state.betas, rej, cfg.barrier_floor,
                                             cfg.min_spacing, cfg.damping)
                 new_t = new.to(device=dev, dtype=state.betas.dtype)
-                if not (new_t.diff() > 0).all() or new_t[0] != 0 or new_t[-1] != 1:
-                    raise ScheduleError(f"adapted ladder not strictly increasing in {new_t.dtype}")
+                # spacing survives the cast up to rounding (half of min_spacing)
+                if (not (new_t.diff() >= 0.5 * cfg.min_spacing).all() or new_t[0] != 0
+                        or new_t[-1] != 1):
+                    raise ScheduleError(f"adapted ladder violates min_spacing in {new_t.dtype}")
                 state = replace(state, betas=new_t)
                 sampler.betas = new_t
             if cfg.adapt_precond and st.n > 1:
