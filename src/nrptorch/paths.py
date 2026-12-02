@@ -112,12 +112,16 @@ class DiagNormalReference:
             raise ShapeError("loc/scale must broadcast to shape (D,)")
         if not (scale > 0).all():
             raise ValueError("scale must be positive")
-        self.loc, self.scale = loc.detach(), scale.detach()
+        # own immutable copies: the device/dtype cache below is never invalidated
+        self.loc, self.scale = loc.detach().clone(), scale.detach().clone()
         self.dim = loc.shape[0]
         self._cache: dict = {}
 
     def _params(self, device, dtype):
-        key = (torch.device(device), dtype)
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        key = (device, dtype)
         if key not in self._cache:  # avoid a host->device copy on every call
             loc = self.loc.to(device=device, dtype=dtype)
             scale = self.scale.to(device=device, dtype=dtype)

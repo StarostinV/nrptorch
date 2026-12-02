@@ -212,7 +212,11 @@ def metrics(samples: torch.Tensor, t: T.Target) -> dict:
         # NaN-propagating: a frozen/constant coordinate makes the minimum NaN
         ess_bulk_min=float(np.min(eb)), ess_tail_min=float(np.min(et)),
         ess_mean_min=float(np.min(em)), rhat_max=float(np.max(rh)) if C > 1 else None,
-        n_invalid_coords=int(sum(not np.isfinite(v) for v in eb + em)),
+        # a coordinate is invalid if any of its diagnostics is non-finite (frozen /
+        # constant chains give NaN ESS or R-hat = inf); counted once per coordinate
+        n_invalid_coords=int(sum(
+            not all(np.isfinite(v) for v in ((eb[i], et[i], em[i]) + ((rh[i],) if C > 1 else ())))
+            for i in range(len(dims)))),
         mean_err=float(((m_hat - mu).abs() / sd).max()),
         sd_err=float((s_hat / sd - 1).abs().max()),
     )
@@ -236,6 +240,8 @@ def run_one(cfg: dict, device, dtype) -> dict:
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
     init = cfg.get("init", "reference")
+    if init not in ("reference", "missed"):
+        raise ValueError(f"unknown init {init!r}")
     if init == "missed" and t.indicator is None:
         raise ValueError("missed-mode init needs a multimodal target")
     if cfg["method"] in ("nrpt", "rpt"):
@@ -284,9 +290,9 @@ def allocation_suite(targets=("mix_sep_10", "funnel_10", "gauss_iso_16"),
 SUITES = {"main": main_suite, "allocation": allocation_suite}
 
 
-def key(c, device, dtype, commit):
+def key(c, device, dtype, commit, hardware):
     return (c["suite"], c["target"], c["method"], c["K"], c["B"], c["warmup"], c["n"], c["seed"],
-            c.get("init", "reference"), str(device), str(dtype), commit)
+            c.get("init", "reference"), str(device), str(dtype), commit, hardware)
 
 
 def main():
@@ -310,15 +316,17 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
     prov = provenance(args.device)
     done = set()
-    if out.exists():  # resume: skip only successful records of the same device/dtype/commit
+    # resume: skip only successful, clean-tree records of the same device/dtype/commit/hardware;
+    # a dirty tree never reuses anything (its code is not identified by the commit)
+    if out.exists() and not prov["dirty"]:
         for line in out.read_text().splitlines():
             r = json.loads(line)
-            if r.get("status") == "ok":
-                done.add(key(r, r["device"], r["dtype"], r.get("commit")))
+            if r.get("status") == "ok" and not r.get("dirty", True):
+                done.add(key(r, r["device"], r["dtype"], r.get("commit"), r.get("hardware")))
     if prov["dirty"] and args.suite != "smoke":
         print("WARNING: src/ or benchmarks/ has uncommitted changes", flush=True)
     for i, c in enumerate(cfgs):
-        if key(c, args.device, dtype, prov["commit"]) in done:
+        if key(c, args.device, dtype, prov["commit"], prov["hardware"]) in done:
             continue
         t0 = time.time()
         try:
