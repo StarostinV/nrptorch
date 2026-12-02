@@ -16,7 +16,9 @@ wired via `core.sshCommand`). Nested in llmlib, gitignored there.
 | M0-M1 sampler | done, codex x3 | - |
 | M2 adaptation + ESS/R-hat | done 2026-12-02 (e5f8c28..a45c386), codex x3 (last round clean) | - |
 | Benchmark campaign | done 2026-12-02 19:15-20:32, commit a45c386, RTX 3060, fp32; results/ (local, git-excluded): main.jsonl 117, allocation.jsonl 54, throughput.jsonl 66; 0 errors | summary below |
-| XRR (layercount) benchmark | design drafted docs/XRR_BENCHMARK_DESIGN.md | user green light |
+| Slot-parameter groups (G posteriors per run) | merged b0f265a; codex: no BLOCKING; G=1 bit-identical | - |
+| GMM suite (exact-truth multimodal, user request 3 Dec) | running since 00:15 from worktree ../nrptorch_wt_gmmrun @ 0f9e700 (codex r2: no BLOCKING); results/gmm.jsonl there | summarize; re-time records ~2-13 (GPU shared 00:15:35-00:20:55 with a precision probe; accuracy unaffected, wall time inflated) |
+| XRR benchmark | design approved 3 Dec; target/ensemble/runner/analysis at 8405ce4; NPE checkpoint copied from galvani (md5 c29f6563...) | codex review running; then throughput measurement and budget decision |
 
 ## Benchmark headline (main suite: K=32 temps, B=16 ladders, 4096 warmup + 8192 sweeps, 3 seeds; medians)
 Estimators: run.py docstring. ESS = min-over-coords rank-normalized bulk ESS of cold draws; w_err = |P_hat(minority mode) - P|.
@@ -35,6 +37,12 @@ Estimators: run.py docstring. ESS = min-over-coords rank-normalized bulk ESS of 
   gauss_iso_16, funnel_10, because sweep cost is flat until the GPU saturates; round-trip rate saturates near
   K=128 (mix_sep_10: 0.031-0.033). The CPU heuristic K-1 ~ 2*Lambda (~11 for mix_sep_10) is far from the GPU
   optimum. Needs replication (3 seeds) before quoting.
+
+## XRR facts
+- Likelihood equals layercount's float64 Parratt NS log-likelihood to 1e-9 (K=1,2,4).
+- float32 Abeles: |dlogL| median ~1e-3, max 0.026 near the truth; float64 is 15x slower on the 3060.
+- Batched stretch move bitwise equal to panpe torchemcee (E=1).
+- Run with the layercount venv: PYTHONPATH=src ../layercount/.venv/bin/python benchmarks/xrr_run.py ...
 
 ## Known gaps (from review round 1, accepted for M1)
 - Scalar oracle reuses path.components; float32 statistical accuracy untested;
