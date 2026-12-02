@@ -279,10 +279,21 @@ class NRPT:
                 raise NonFiniteError(f"nonfinite densities: {n_l} local proposals, {n_x} exchange "
                                      f"ratios, {n_r} reference draws (by sweep {state.sweep_index})")
 
-    def warmup(self, state: NRPTState, n_sweeps: int, adapt_schedule: bool = False):
-        """Run sweeps and discard draws; returns (state with reset diagnostics, warmup summary)."""
-        if adapt_schedule:
-            raise NotImplementedError("schedule adaptation is milestone M2")
+    def warmup(self, state: NRPTState, n_sweeps: int, adapt_schedule: bool = False,
+               adapt_local: bool = False, adaptation=None):
+        """Run sweeps and discard draws; returns (state with reset diagnostics, info).
+
+        ``adapt_schedule`` re-places the ladder by equal estimated barrier;
+        ``adapt_local`` tunes step sizes and the diagonal preconditioner. Pass an
+        ``AdaptationConfig`` as ``adaptation`` for full control (overrides the
+        flags). All adapted parameters are frozen when warmup returns.
+        """
+        from .adaptation import AdaptationConfig, adaptive_warmup
+        if adaptation is None and (adapt_schedule or adapt_local):
+            adaptation = AdaptationConfig(adapt_schedule=adapt_schedule,
+                                          adapt_step_size=adapt_local, adapt_precond=adapt_local)
+        if adaptation is not None:
+            return adaptive_warmup(self, state, n_sweeps, adaptation)
         before = state.diagnostics
         for _ in range(n_sweeps):
             state = self.sweep(state)

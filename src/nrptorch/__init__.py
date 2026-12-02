@@ -12,3 +12,6 @@ __all__ = [
     "deo_kernel", "pair_lower_indices", "permute_slots", "update_round_trips", "rwm_kernel",
 ]
 __version__ = "0.0.1"
+
+from .adaptation import AdaptationConfig, ScheduleError, schedule_from_barrier  # noqa: E402
+__all__ += ["AdaptationConfig", "ScheduleError", "schedule_from_barrier"]

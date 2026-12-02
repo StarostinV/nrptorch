@@ -1,0 +1,193 @@
+"""Warmup-only adaptation: annealing schedule, RWM step sizes, diagonal preconditioner.
+
+Round structure (spec 6.1): warmup is split into rounds of geometrically
+growing length (first_round, 2*first_round, ...); the remainder of the budget
+is folded into the last round. In each round the first ``discard_frac`` of
+sweeps re-equilibrate after the previous round's parameter change and are
+excluded from the round's statistics.
+
+At the end of every round except the last:
+* schedule: mean edge rejection r_i = mean(1 - alpha_i) over attempts gives a
+  piecewise-linear cumulative barrier Lambda(beta_i) = sum_{j<i} max(r_j, floor);
+  new betas invert it at equally spaced quantiles (small-gap approximation
+  r_i ~ lambda(beta_i) * dbeta_i);
+* preconditioner: per-slot coordinate variances of the round's draws,
+  shrunk toward ``precond_floor``; step sizes reset to 2.38 / sqrt(D).
+The last round never changes the schedule or preconditioner, so step sizes
+are tuned on the frozen production ladder.
+
+Step sizes adapt every sweep (all rounds) by Robbins-Monro on the log scale,
+log eps_k += gamma_t * (acc_k - target), gamma_t = scale / (t + 1)^kappa with
+t restarting each round; acc_k is that sweep's acceptance fraction at slot k
+over ladders and local steps. Bounded to [min_step, max_step].
+
+All parameters are frozen once warmup returns; nothing here runs in sample().
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+
+import torch
+from torch import Tensor
+
+from .state import Diagnostics, NRPTState, accum_dtype
+
+
+class ScheduleError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class AdaptationConfig:
+    adapt_schedule: bool = True
+    adapt_step_size: bool = True
+    adapt_precond: bool = True
+    first_round: int = 128
+    discard_frac: float = 0.25
+    target_accept: float = 0.234
+    rm_scale: float = 1.0
+    rm_kappa: float = 0.6
+    min_step: float = 1e-6
+    max_step: float = 1e3
+    barrier_floor: float = 1e-8  # per-edge floor for strict invertibility
+    min_spacing: float = 1e-6  # minimum beta gap
+    damping: float = 0.0  # new = (1-d) * proposed + d * old
+    precond_floor: float = 1e-3
+    precond_prior_n: float = 5.0  # Stan-style shrinkage weight toward precond_floor
+
+    def round_lengths(self, n_sweeps: int) -> list[int]:
+        if n_sweeps <= 0:
+            return []
+        lens, n = [], self.first_round
+        while sum(lens) + n <= n_sweeps:
+            lens.append(n)
+            n *= 2
+        rem = n_sweeps - sum(lens)
+        if not lens:
+            return [n_sweeps]
+        lens[-1] += rem
+        return lens
+
+
+def cumulative_barrier(betas: Tensor, rejection: Tensor, floor: float) -> Tensor:
+    """Lambda at each grid point, (K,), Lambda[0] = 0."""
+    inc = rejection.clamp(min=floor)
+    return torch.cat([torch.zeros(1, dtype=inc.dtype), inc.cumsum(0)])
+
+
+def schedule_from_barrier(betas: Tensor, rejection: Tensor, floor: float = 1e-8,
+                          min_spacing: float = 1e-6, damping: float = 0.0) -> Tensor:
+    """Equal-barrier ladder of the same size from per-edge rejection estimates.
+
+    betas (K,) float64 on CPU, rejection (K-1,). Keeps the grid when the total
+    barrier is zero or the estimates are not finite.
+    """
+    betas = betas.detach().double().cpu()
+    rejection = rejection.detach().double().cpu()
+    K = betas.numel()
+    if rejection.shape != (K - 1,):
+        raise ValueError("rejection must have shape (K-1,)")
+    if not torch.isfinite(rejection).all() or float(rejection.sum()) <= 0:
+        return betas.clone()
+    lam = cumulative_barrier(betas, rejection, floor)
+    targets = torch.linspace(0, float(lam[-1]), K, dtype=torch.float64)
+    idx = torch.searchsorted(lam, targets, right=True).clamp(1, K - 1) - 1
+    frac = (targets - lam[idx]) / (lam[idx + 1] - lam[idx])
+    new = betas[idx] + frac.clamp(0, 1) * (betas[idx + 1] - betas[idx])
+    new[0], new[-1] = 0.0, 1.0
+    if damping > 0:
+        new = (1 - damping) * new + damping * betas
+    # enforce minimum spacing by a forward pass anchored at both ends
+    if min_spacing * (K - 1) >= 1:
+        raise ScheduleError(f"min_spacing {min_spacing} infeasible for K={K}")
+    for i in range(1, K - 1):
+        new[i] = max(float(new[i]), float(new[i - 1]) + min_spacing)
+    for i in range(K - 2, 0, -1):
+        new[i] = min(float(new[i]), float(new[i + 1]) - min_spacing)
+    if new[1] - new[0] < min_spacing * (1 - 1e-9) or not (new.diff() > 0).all():
+        raise ScheduleError("cannot satisfy strict monotone spacing")
+    return new
+
+
+@dataclass
+class _RoundStats:
+    rej_sum: Tensor
+    attempts: Tensor
+    x_sum: Tensor
+    x_sq: Tensor
+    n: int = 0
+
+
+def adaptive_warmup(sampler, state: NRPTState, n_sweeps: int, cfg: AdaptationConfig):
+    """Run adaptive warmup; returns (state with frozen params and reset diagnostics, info)."""
+    B, K, D = state.shape
+    dev = state.x.device
+    fd = accum_dtype(dev)
+    history = []
+    lens = cfg.round_lengths(n_sweeps)
+    for r, n_round in enumerate(lens):
+        last = r == len(lens) - 1
+        n_discard = int(cfg.discard_frac * n_round)
+        st = _RoundStats(torch.zeros(K - 1, dtype=fd, device=dev),
+                         torch.zeros(K - 1, dtype=torch.int64, device=dev),
+                         torch.zeros(K, D, dtype=fd, device=dev),
+                         torch.zeros(K, D, dtype=fd, device=dev))
+        round_start = state.diagnostics
+        log_step = state.step_size.log()
+        for t in range(n_round):
+            before = state.diagnostics
+            state = sampler.sweep(state)
+            after = state.diagnostics
+            if cfg.adapt_step_size and sampler.L > 0:
+                acc = (after.local_accepts - before.local_accepts)[1:].to(state.x.dtype) / (B * sampler.L)
+                gamma = cfg.rm_scale / (t + 1) ** cfg.rm_kappa
+                log_step = torch.cat([log_step[:1], log_step[1:] + gamma * (acc - cfg.target_accept)])
+                log_step = log_step.clamp(math.log(cfg.min_step), math.log(cfg.max_step))
+                state = replace(state, step_size=log_step.exp())
+            if t >= n_discard:
+                st.rej_sum += after.edge_rejection_sum - before.edge_rejection_sum
+                st.attempts += after.edge_attempts - before.edge_attempts
+                xs = state.x.to(fd)
+                st.x_sum += xs.sum(0)
+                st.x_sq += (xs * xs).sum(0)
+                st.n += B
+        # ---- end of round: host-side decisions (one sync per round)
+        rej = (st.rej_sum / st.attempts.clamp(min=1)).double().cpu()
+        rej = torch.where(st.attempts.cpu() > 0, rej, torch.full_like(rej, float("nan")))
+        rec = dict(round=r, n_sweeps=n_round, betas=state.betas.double().cpu().clone(),
+                   edge_rejection=rej, barrier=float(torch.nansum(rej)),
+                   step_size=state.step_size.double().cpu().clone(),
+                   local_accept_rate=_round_local_accept(round_start, state.diagnostics),
+                   round_trip_rate=float((state.diagnostics.round_trips - round_start.round_trips).sum())
+                   / (n_round * B))
+        if not last:
+            if cfg.adapt_schedule:
+                new = schedule_from_barrier(state.betas, rej, cfg.barrier_floor,
+                                            cfg.min_spacing, cfg.damping)
+                new_t = new.to(device=dev, dtype=state.betas.dtype)
+                if not (new_t.diff() > 0).all() or new_t[0] != 0 or new_t[-1] != 1:
+                    raise ScheduleError(f"adapted ladder not strictly increasing in {new_t.dtype}")
+                state = replace(state, betas=new_t)
+                sampler.betas = new_t
+            if cfg.adapt_precond and st.n > 1:
+                mean = st.x_sum / st.n
+                var = (st.x_sq / st.n - mean * mean).clamp(min=0) * st.n / (st.n - 1)
+                w = st.n / (st.n + cfg.precond_prior_n)
+                pre = (w * var + (1 - w) * cfg.precond_floor).clamp(min=cfg.precond_floor)
+                pre = torch.cat([state.precond_diag[:1], pre[1:].to(state.x.dtype)])
+                step = torch.full_like(state.step_size, 2.38 / math.sqrt(D))
+                state = replace(state, precond_diag=pre, step_size=step)
+        rec["new_betas"] = state.betas.double().cpu().clone()
+        history.append(rec)
+    sampler._check_nonfinite(state)
+    final = state.diagnostics.summary(sampler.exchange)
+    state = replace(state, diagnostics=Diagnostics.zeros(B, K, dev))
+    return state, dict(rounds=history, final_round=history[-1] if history else None, cumulative=final)
+
+
+def _round_local_accept(before: Diagnostics, after: Diagnostics) -> Tensor:
+    att = (after.local_attempts - before.local_attempts).double().cpu()
+    acc = (after.local_accepts - before.local_accepts).double().cpu()
+    return torch.where(att > 0, acc / att.clamp(min=1), torch.full_like(att, float("nan")))
