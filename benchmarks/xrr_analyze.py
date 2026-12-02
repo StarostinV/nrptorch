@@ -90,8 +90,13 @@ def calibration(draws, z_true, K, n_null=2000, seed=0):
     cov50 = ((z_true >= lo50) & (z_true <= hi50)).mean(0)
     cov90 = ((z_true >= lo90) & (z_true <= hi90)).mean(0)
     ess = np.full((G, NS), float(C * S)) if C == 1 else indicator_ess(draws, z_true)
-    # constant indicator (PIT exactly 0 or 1): ESS undefined -> median finite ESS of that coordinate
-    med = np.nanmedian(np.where(np.isfinite(ess), ess, np.nan), 0)
+    # constant indicator (PIT exactly 0 or 1): ESS undefined. Borrow the median finite ESS of
+    # that coordinate (an assumption, reported as frac_ess_borrowed); if no curve has a finite
+    # ESS for a coordinate, use the draw count (most sensitive null; reported).
+    const = ~np.isfinite(ess)
+    finite_any = np.isfinite(ess).any(0)
+    med = np.array([np.median(ess[np.isfinite(ess[:, j]), j]) if finite_any[j] else float(C * S)
+                    for j in range(NS)])
     ess = np.where(np.isfinite(ess), ess, med[None])
     n = np.clip(np.rint(ess), 1, C * S).astype(np.int64)  # (G, NS)
     rng = np.random.default_rng(seed)
@@ -106,6 +111,7 @@ def calibration(draws, z_true, K, n_null=2000, seed=0):
                 ks_stat_max=float(ks_obs.max()), n_bonferroni_fail=int((p < 0.05 / NS).sum()),
                 ks_p_naive_min=float(min(stats.kstest(pit[:, j], "uniform").pvalue for j in range(NS))),
                 indicator_ess_median=float(np.median(ess)), indicator_ess_p05=float(np.quantile(ess, 0.05)),
+                frac_ess_borrowed=float(const.mean()), n_coords_all_constant=int((~finite_any).sum()),
                 cov50=cov50.tolist(), cov90=cov90.tolist(),
                 cov50_mean=float(cov50.mean()), cov90_mean=float(cov90.mean()),
                 cov_se50=float(np.sqrt(0.25 / G)), cov_se90=float(np.sqrt(0.09 / G)),
@@ -175,14 +181,16 @@ def coverage(draws, z_true, K, pr=None, cands=None, npe_prof=None, best_known=No
             qual = c2 <= best_known[g] + L95
             Pn = npe_prof[g]
             res["n_qual"].append(int(qual.sum()))
-            if qual.any() and len(Pn) >= 4:
+            if len(Pn) < 4:
+                res["n_qual_unc_by_npe"].append(None)  # too few NPE solutions to set tau: unknown
+            elif qual.any():
                 hn = len(Pn) // 2
                 perm = torch.randperm(len(Pn), generator=torch.Generator().manual_seed(g))
                 tau_n = float(np.quantile(nn_dist(Pn[perm[:hn]], Pn[perm[hn:]]).numpy(), 0.99))
                 dq = nn_dist(P_d[torch.as_tensor(qual)], Pn).numpy()
                 res["n_qual_unc_by_npe"].append(int((dq > tau_n).sum()))
             else:
-                res["n_qual_unc_by_npe"].append(int(qual.sum()) if len(Pn) < 4 else 0)
+                res["n_qual_unc_by_npe"].append(0)
     return res
 
 
@@ -264,7 +272,7 @@ def main(root):
             cov = coverage(draws, d["z_true"], K, pr=pr if cset == "sel" else None, cands=cands,
                            npe_prof=npe_prof if (cset == "sel" and meta["method"] != "npe") else None,
                            best_known=best_known)
-            r["per_curve"] = {k: v for k, v in cov.items() if v}
+            r["per_curve"] = {k: v for k, v in cov.items() if len(v)}
             r["coverage"] = dict(
                 frac_true_uncovered=float(np.mean(cov["uncovered_true"])),
                 tau_median=float(np.median(cov["tau"])),
@@ -275,8 +283,10 @@ def main(root):
                     total_uncovered_clusters=int(np.sum(cov["n_unc_clusters"])),
                     median_candidates=float(np.median(cov["n_cand"])))
             if cov["n_qual"]:
+                known = [v for v in cov["n_qual_unc_by_npe"] if v is not None]
                 r["coverage"].update(
-                    frac_curves_mcmc_solution_missing_from_npe=float(np.mean(np.array(cov["n_qual_unc_by_npe"]) > 0)))
+                    frac_curves_mcmc_solution_missing_from_npe=float(np.mean(np.array(known) > 0)) if known else None,
+                    n_curves_npe_coverage_unknown=int(sum(v is None for v in cov["n_qual_unc_by_npe"])))
             gap = d["best_chi2_cold"] - best_known
             r["chi2_gap"] = dict(median=float(np.median(gap)), frac_gt_2=float(np.mean(gap > 2.0)),
                                  frac_gt_10=float(np.mean(gap > 10.0)), max=float(np.max(gap)),

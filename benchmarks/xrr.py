@@ -17,8 +17,9 @@ stick-breaking / roughness transform, contrast check, residuals): in float32,
 sigmoid saturates to exactly 1 for z >~ 17 and the fractional-power stick
 transform turns that into log-likelihood errors of ~100 (codex review, 3 Dec).
 Only the reflectivity kernel runs in the problem dtype (float32 by default):
-measured vs full float64 (benchmarks/test_xrr.py), |d log L| <= 0.041 at states within
-50 log units of the curve's best state and <= 0.44 anywhere (K = 1, 2, 4, incl. |z| <= 30).
+measured vs full float64 (benchmarks/test_xrr.py; empirical, not a bound): |d log L| <= 0.041
+at sampled states within 50 log units of the curve's best and up to ~0.5 far below it
+(K = 1, 2, 4, incl. |z| <= 30; codex probes: 0.014 near the best, 0.51 worst).
 This deviates from the design's float64 likelihood for a 15x speed-up on the RTX 3060.
 
 Likelihood (layercount DESIGN section 2, s known per curve):

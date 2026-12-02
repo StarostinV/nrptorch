@@ -80,7 +80,8 @@ class Best:
 
     def update(self, ll, z):
         """ll (G, m), z (G, m, NS)."""
-        ll = torch.nan_to_num(ll.double(), nan=float("-inf"))
+        ll = ll.double()
+        ll = torch.where(torch.isfinite(ll), ll, torch.full_like(ll, float("-inf")))  # NaN/+-inf -> no winner
         m, a = ll.max(1)
         zb = torch.gather(z, 1, a[:, None, None].expand(-1, 1, z.shape[2]))[:, 0].double()
         better = m > self.ll
@@ -91,7 +92,10 @@ class Best:
         """chi2 recomputed in float64 at the stored z (not from the float32-kernel ll)."""
         g = torch.arange(self.z.shape[0], device=self.z.device)
         with torch.no_grad():
-            c2 = pr.chi2(self.z.to(pr.q.device), g.to(pr.q.device), kernel_dtype=torch.float64)
+            z = self.z.to(pr.q.device)
+            c2 = pr.chi2(z, g.to(pr.q.device), kernel_dtype=torch.float64)
+            ok = torch.isfinite(self.ll.to(pr.q.device)) & torch.isfinite(pr.log_reference(z))
+            c2 = torch.where(ok, c2, torch.full_like(c2, float("inf")))  # no valid state visited
         return c2.cpu().numpy(), self.z.cpu().numpy()
 
 
@@ -120,7 +124,7 @@ def run_pt(pr, exchange, warmup, n, thin, seed):
     x = out.view(-1, G, LADDERS, NS).permute(1, 2, 0, 3)  # (G, 4 ladders, S, NS)
     extra = dict(round_trip_rate=d["group_round_trip_rate"].tolist(),
                  barrier=d["group_barrier_estimate"].tolist(),
-                 nonfinite_init=0,  # initialize() redraws reference slots or raises
+                 nonfinite_init=None,  # not counted: initialize() redraws nonfinite reference slots or raises
                  nonfinite_warmup=w["nonfinite_local"] + w["nonfinite_exchange"] + w["nonfinite_reference"],
                  nonfinite_sample=d["nonfinite_local"] + d["nonfinite_exchange"] + d["nonfinite_reference"],
                  betas=st.betas.cpu().numpy())
@@ -272,7 +276,8 @@ def run_npe(pr, data, seed, run_dir="runs/npe_k4_11ea3df"):
     best = Best(G, pr.NS, DEV)
     best.update(ll.view(G, KEEP), flat.view(G, KEEP, pr.NS))
     return out[:, None], 0.0, t1 - t0, dict(frac_contrast_invalid=invalid, npe_run=run_dir,
-                                            npe_samples_per_curve=KEEP, nonfinite_sample=0), best, None
+                                            npe_samples_per_curve=KEEP,
+                                            nonfinite_sample=int((~torch.isfinite(flat)).any(1).sum())), best, None
 
 
 def per_curve_diagnostics(x):

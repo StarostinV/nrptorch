@@ -207,3 +207,27 @@ def test_calibration_null_accounts_for_dependent_draws():
     assert good["ks_p_min"] > 0.01, good["ks_p_min"]
     bad = XA.calibration(0.5 * x[..., None], z_true, K=1, n_null=1000)
     assert bad["ks_p_min"] < 0.005, bad["ks_p_min"]
+
+
+def test_best_tracker_ignores_nonfinite_and_reports_no_winner():
+    import xrr_run as XR
+    d = X.simulate_curves(2, 2, seed=5)
+    pr = X.XRRProblem(2, d["q"], d["y"], d["s"], device="cpu", dtype=F64)
+    b = XR.Best(2, pr.NS, "cpu")
+    ll = torch.tensor([[float("-inf"), float("-inf")], [float("nan"), float("inf")]], dtype=F64)
+    b.update(ll, torch.zeros(2, 2, pr.NS, dtype=F64))
+    c2, _ = b.chi2(pr)
+    assert np.isinf(c2).all()
+    b.update(torch.tensor([[-5.0, -3.0], [float("inf"), -7.0]], dtype=F64),
+             torch.tensor(d["z_true"], dtype=F64)[:, None].expand(2, 2, pr.NS).clone())
+    c2, _ = b.chi2(pr)
+    assert np.isfinite(c2).all() and float(b.ll[1]) == -7.0
+
+
+def test_calibration_all_constant_indicator_does_not_crash():
+    import xrr_analyze as XA
+    XA.prior_sd = lambda K, n=0: np.ones(1)
+    z_true = np.zeros((50, 1))
+    x = np.ones((50, 4, 64, 1))  # every draw above every truth: indicator constant everywhere
+    r = XA.calibration(x, z_true, K=1, n_null=200)
+    assert r["n_coords_all_constant"] == 1 and r["ks_p_min"] < 0.01
