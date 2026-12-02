@@ -30,6 +30,9 @@ class Target:
     indicator: Optional[Callable] = None  # (..., D) -> (...,) bool, the minority/negative mode
     family: str = ""
     truth: dict = field(default_factory=dict)
+    # Gaussian mixtures: component responsibilities r_m(x) (exact weights via E_p[r_m] = w_m)
+    responsibilities: Optional[Callable] = None  # (N, D) float64 -> (N, M)
+    start_sample: Optional[Callable] = None  # missed-mode init: (n, generator) -> exact draws of one mode
 
     def check_truth(self, n=1_000_000, seed=12345):
         """Exact-sample moments minus analytic truth, in units of their MC standard error."""
@@ -175,6 +178,101 @@ def double_well(D, h=6.0, tilt=0.5, sd_rest=1.0, ref=2.0):
                   indicator, family="multimodal", truth=truth)
 
 
+def gmm(D, M, sep, seed, scale_range=(0.5, 2.0), eig_range=(0.25, 4.0), w_floor=0.05):
+    """Gaussian mixture with random SPD covariances and unequal weights (exact truth).
+
+    Covariance of component m: s_m * Q_m diag(lam_m) Q_m^T with Q_m Haar-random,
+    lam ~ logU(eig_range), s_m ~ logU(scale_range) (width disparity between modes).
+    Weights ~ Dirichlet(1), floored at w_floor and renormalized.
+    Means: drawn by rejection in a box until every pair is separated by at least
+    `sep` in the Mahalanobis metric of the pooled (average) component covariance
+    in both directions: min(dist_{Sigma_a}, dist_{Sigma_b}) >= sep.
+    """
+    g = torch.Generator().manual_seed(seed)
+    covs, chols = [], []
+    for _ in range(M):
+        A = torch.randn(D, D, generator=g, dtype=F64)
+        Q, R = torch.linalg.qr(A)
+        Q = Q * torch.sign(torch.diagonal(R))
+        lo, hi = (math.log(v) for v in eig_range)
+        lam = torch.exp(lo + (hi - lo) * torch.rand(D, generator=g, dtype=F64))
+        slo, shi = (math.log(v) for v in scale_range)
+        s = math.exp(slo + (shi - slo) * float(torch.rand(1, generator=g, dtype=F64)))
+        C = s * (Q * lam) @ Q.T
+        C = 0.5 * (C + C.T)
+        covs.append(C)
+        chols.append(torch.linalg.cholesky(C))
+    covs = torch.stack(covs)
+    chols = torch.stack(chols)
+    precs = torch.cholesky_inverse(chols)
+    e = -torch.log(torch.rand(M, generator=g, dtype=F64))  # Dirichlet(1) via exponentials
+    w = e / e.sum()
+    w = torch.clamp(w, min=w_floor)
+    w = w / w.sum()
+    box = sep * math.sqrt(scale_range[1] * eig_range[1]) * max(1.0, M ** (1.0 / D))
+    for _ in range(100000):
+        mu = (torch.rand(M, D, generator=g, dtype=F64) * 2 - 1) * box
+        ok = True
+        for a in range(M):
+            for b in range(a + 1, M):
+                d = mu[a] - mu[b]
+                da = float(d @ precs[a] @ d) ** 0.5
+                db = float(d @ precs[b] @ d) ** 0.5
+                if min(da, db) < sep:
+                    ok = False
+                    break
+            if not ok:
+                break
+        if ok:
+            break
+    else:
+        raise RuntimeError("could not place separated means")
+    logdets = 2 * torch.log(torch.diagonal(chols, dim1=-2, dim2=-1)).sum(-1)
+    consts = torch.log(w) - 0.5 * logdets - 0.5 * D * LOG2PI
+    cache = {}
+
+    def comp_logp(x):
+        key = (x.device, x.dtype)
+        if key not in cache:
+            cache[key] = (mu.to(x), precs.to(x), consts.to(x))
+        m_, P_, c_ = cache[key]
+        diff = x[:, None, :] - m_[None]  # (N, M, D)
+        maha = torch.einsum("nmd,mde,nme->nm", diff, P_, diff)
+        return c_[None] - 0.5 * maha  # (N, M) = log w_m + log N_m(x)
+
+    def log_prob(x):
+        return torch.logsumexp(comp_logp(x), -1)
+
+    def responsibilities(x):
+        lp = comp_logp(x)
+        return torch.softmax(lp, -1)
+
+    def sample(n, g2):
+        c = torch.multinomial(w, n, replacement=True, generator=g2)
+        z = torch.randn(n, D, generator=g2, dtype=F64)
+        return mu[c] + torch.einsum("nde,ne->nd", chols[c], z)
+
+    big = int(torch.argmax(w))
+
+    def start_sample(n, g2):  # exact draws from the largest component only
+        z = torch.randn(n, D, generator=g2, dtype=F64)
+        return mu[big] + z @ chols[big].T
+
+    mean = (w[:, None] * mu).sum(0)
+    second = (w[:, None, None] * (covs + mu[:, :, None] * mu[:, None, :])).sum(0)
+    cov = second - torch.outer(mean, mean)
+    sd = cov.diagonal().sqrt()
+    ref = float((mu.abs().max() + 3 * sd.max()).item()) / 2.0
+    truth = dict(mean=mean, sd=sd, cov=cov, weights=w, mu=mu, n_comp=M, sep=sep)
+    return Target(f"gmm_d{D}_m{M}_s{sep:g}", D, log_prob, torch.full((D,), ref, dtype=F64), sample,
+                  family="gmm", truth=truth, responsibilities=responsibilities,
+                  start_sample=start_sample)
+
+
+GMM_SUITE = {f"gmm_d{D}_m{M}_s{s}": (lambda D=D, M=M, s=s: gmm(D, M, s, seed=1000 + 10 * D + M + s))
+             for D, M in ((2, 4), (8, 4), (16, 8), (32, 4)) for s in (6, 10)}
+
+
 SUITE = {
     "gauss_iso_4": lambda: gauss_iso(4),
     "gauss_iso_16": lambda: gauss_iso(16),
@@ -185,6 +283,7 @@ SUITE = {
     "mix_entropic_5": lambda: mixture_entropic(5),
     "funnel_10": lambda: funnel(10),
     "double_well_5": lambda: double_well(5),
+    **GMM_SUITE,
 }
 
 

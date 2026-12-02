@@ -87,8 +87,11 @@ def provenance(device):
 
 # ------------------------------------------------------------------ methods
 def missed_mode_init(t, n, seed, device, dtype):
-    """n exact draws from the majority mode only (indicator False)."""
+    """n exact draws from one mode only: the largest GMM component, or the
+    majority indicator region (indicator False) for two-mode targets."""
     g = torch.Generator().manual_seed(10_000 + seed)
+    if t.start_sample is not None:
+        return t.start_sample(n, g).to(device=device, dtype=dtype)
     out = []
     while sum(o.shape[0] for o in out) < n:
         x = t.exact_sample(4 * n, g)
@@ -220,6 +223,24 @@ def metrics(samples: torch.Tensor, t: T.Target) -> dict:
         mean_err=float(((m_hat - mu).abs() / sd).max()),
         sd_err=float((s_hat / sd - 1).abs().max()),
     )
+    if t.responsibilities is not None:  # Gaussian mixture: exact weights via E_p[r_m] = w_m
+        w = t.truth["weights"]
+        M = w.numel()
+        r = torch.cat([t.responsibilities(c) for c in x.reshape(-1, D).split(65536)]).view(S, C, M)
+        per_chain = r.mean(0)  # (C, M)
+        w_hat = per_chain.mean(0)
+        cov_hat = torch.cov(x.reshape(-1, D).T)
+        sdt = t.truth["sd"]
+        out.update(
+            gmm_tv=float(0.5 * (w_hat - w).abs().sum()),
+            gmm_w_err_max=float((w_hat - w).abs().max()),
+            gmm_missed=int((w_hat < w / 10).sum()),  # components with < 10% of their mass
+            gmm_n_comp=M,
+            gmm_tv_se=float(0.5 * (per_chain - w).abs().sum(1).std() / math.sqrt(C)) if C > 1 else None,
+            # chains that visit every component at least once (responsibility > 0.5 in some draw)
+            gmm_frac_chains_all=float(((r > 0.5).any(0).all(-1)).double().mean()),
+            cov_err=float(((cov_hat - t.truth["cov"]) / torch.outer(sdt, sdt)).abs().max()),
+        )
     if t.indicator is not None:
         ind = t.indicator(x).double()  # (S, C)
         per_chain = ind.mean(0)
@@ -242,7 +263,7 @@ def run_one(cfg: dict, device, dtype) -> dict:
     init = cfg.get("init", "reference")
     if init not in ("reference", "missed"):
         raise ValueError(f"unknown init {init!r}")
-    if init == "missed" and t.indicator is None:
+    if init == "missed" and t.indicator is None and t.start_sample is None:
         raise ValueError("missed-mode init needs a multimodal target")
     if cfg["method"] in ("nrpt", "rpt"):
         samples, tw, ts, eps, extra = run_pt(
@@ -269,7 +290,7 @@ def run_one(cfg: dict, device, dtype) -> dict:
 
 # ------------------------------------------------------------------ suites
 def main_suite(seeds=(0, 1, 2), K=32, B=16, warmup=4096, n=8192):
-    for target in T.SUITE:
+    for target in [t for t in T.SUITE if t not in T.GMM_SUITE]:
         inits = ["reference"] + (["missed"] if T.get(target).indicator is not None else [])
         for init in inits:
             for seed in seeds:
@@ -287,7 +308,19 @@ def allocation_suite(targets=("mix_sep_10", "funnel_10", "gauss_iso_16"),
                            warmup=warmup, n=n, seed=seed, init="reference")
 
 
-SUITES = {"main": main_suite, "allocation": allocation_suite}
+def gmm_suite(seeds=(0, 1, 2), K=128, B=16, warmup=4096, n=8192):
+    """K = 128: the prior-like reference is broad, so the barrier grows ~ D log(width ratio);
+    sweep cost is flat to ~16k states on the GPU, so the larger ladder is nearly free.
+    RWM gets B*K = 2048 chains (equal evaluations per sweep)."""
+    for target in T.GMM_SUITE:
+        for init in ("reference", "missed"):
+            for seed in seeds:
+                for method in ("nrpt", "rpt", "rwm"):
+                    yield dict(suite="gmm", target=target, method=method, K=K, B=B,
+                               warmup=warmup, n=n, seed=seed, init=init)
+
+
+SUITES = {"main": main_suite, "allocation": allocation_suite, "gmm": gmm_suite}
 
 
 def key(c, device, dtype, commit, hardware):
@@ -308,7 +341,8 @@ def main():
         cfgs = [dict(suite="smoke", target=tg, method=m, K=8, B=4, warmup=512, n=400, seed=0,
                      init=init)
                 for tg in T.SUITE for m in ("nrpt", "rpt", "rwm")
-                for init in (["reference", "missed"] if T.get(tg).indicator is not None
+                for init in (["reference", "missed"]
+                             if (T.get(tg).indicator is not None or T.get(tg).start_sample is not None)
                              else ["reference"])]
     else:
         cfgs = list(SUITES[args.suite]())
