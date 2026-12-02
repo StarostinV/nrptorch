@@ -53,7 +53,9 @@ class RandomWalkMH:
         self.step_size = step_size
 
     def initial_step_size(self, K: int, device, dtype) -> Tensor:
-        s = torch.as_tensor(self.step_size, device=device, dtype=dtype)
+        s = self.step_size
+        s = (s.detach() if isinstance(s, Tensor) else torch.as_tensor(s, dtype=torch.float64))
+        s = s.to(device=device, dtype=dtype)
         if s.dim() == 0:
             s = s.expand(K).clone()
         if s.shape != (K,):

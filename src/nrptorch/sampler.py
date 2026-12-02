@@ -172,7 +172,8 @@ class NRPT:
             if n_temperatures is None:
                 raise ValueError("pass n_temperatures or betas")
             betas = torch.linspace(0.0, 1.0, n_temperatures, dtype=torch.float64)
-        betas = torch.as_tensor(betas, dtype=torch.float64)
+        betas = (betas.detach().to(torch.float64) if isinstance(betas, Tensor)
+                 else torch.as_tensor(betas, dtype=torch.float64))
         if n_temperatures is not None and betas.numel() != n_temperatures:
             raise ValueError("n_temperatures disagrees with len(betas)")
         if betas.dim() != 1 or betas.numel() < 2:
@@ -214,7 +215,7 @@ class NRPT:
             D = x.shape[1]
             x = x.view(B, K, D)
         else:
-            x = torch.as_tensor(x0, device=self.device, dtype=self.dtype)
+            x = torch.as_tensor(x0).detach().to(device=self.device, dtype=self.dtype)
             if x.dim() != 3 or x.shape[:2] != (B, K):
                 raise ShapeError(f"x0 must have shape ({B}, {K}, D), got {tuple(x.shape)}")
             D = x.shape[2]
@@ -235,13 +236,14 @@ class NRPT:
             x = x.clone(); lq = lq.clone(); sc = sc.clone()
             x[bad], lq[bad], sc[bad] = xn, lqn, scn
         rid = torch.arange(K, device=self.device).expand(B, K).clone()
-        step = self.explorer.initial_step_size(K, self.device, self.dtype)
+        step = self.explorer.initial_step_size(K, self.device, self.dtype).detach()
         return NRPTState(
             x=x, log_q=lq, score=sc, replica_id=rid, betas=self.betas, step_size=step,
             precond_diag=torch.ones(K, D, device=self.device, dtype=self.dtype),
             parity=0, sweep_index=0, diagnostics=Diagnostics.zeros(B, K, self.device))
 
     # ----------------------------------------------------------------- sweeps
+    @torch.no_grad()
     def draw_randomness(self, state: NRPTState) -> SweepRandomness:
         B, K, D = state.shape
         if self.exchange == "deo":

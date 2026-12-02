@@ -243,17 +243,33 @@ def test_reference_refresh_nonfinite_is_counted_and_confined():
         s2.sample(s2.initialize(-torch.rand(64, 2, 1, dtype=F64) - 0.1), 50)
 
 
-def test_no_autograd_graph_across_sweeps(gauss):
-    w = torch.tensor(1.0, dtype=F64, requires_grad=True)
-    path = GeometricPath(gauss.prior.log_prob, gauss.prior.sample,
-                         log_likelihood=lambda x: -w * x[:, 0] ** 2)
-    s = NRPT(path, RandomWalkMH(0.5), n_temperatures=4, n_ladders=3, dtype=F64)
-    st = s.initialize()
-    res = s.sample(st, 5)
-    st2, _ = s.warmup(res.state, 3)
-    for t in (st.score, res.state.score, st2.score, st2.log_q, st2.x,
-              st2.diagnostics.edge_accept_prob_sum):
+def _no_graph(*ts):
+    for t in ts:
         assert not t.requires_grad and t.grad_fn is None
+
+
+def test_no_autograd_graph_across_sweeps(gauss):
+    from nrptorch import sweep_kernel
+    w = torch.tensor(1.0, dtype=F64, requires_grad=True)
+    loc = torch.zeros(gauss.D, dtype=F64, requires_grad=True)  # differentiable reference
+    ref = DiagNormalReference(loc, torch.ones(gauss.D, dtype=F64))
+    path = GeometricPath(ref.log_prob, ref.sample, log_likelihood=lambda x: -w * x[:, 0] ** 2)
+    betas = torch.linspace(0, 1, 4, dtype=F64, requires_grad=True)
+    s = NRPT(path, RandomWalkMH(torch.tensor(0.5, requires_grad=True)), betas=betas,
+             n_ladders=3, dtype=F64)
+    x0 = (torch.zeros(1, 1, gauss.D, dtype=F64, requires_grad=True) * 1).expand(3, 4, gauss.D)
+    for st in (s.initialize(), s.initialize(x0)):
+        _no_graph(st.x, st.score, st.log_q, st.betas, st.step_size)
+        rand = s.draw_randomness(st)
+        _no_graph(rand.x_ref, *rand.local[0], rand.log_u_exchange)
+        new = sweep_kernel(s.path, s.explorer, st, rand, s.pairs)  # direct kernel call
+        _no_graph(new.x, new.score, new.log_q, new.diagnostics.edge_accept_prob_sum)
+        new = s.sweep(st)
+        _no_graph(new.x, new.score, new.log_q)
+        res = s.sample(st, 5)
+        st2, _ = s.warmup(res.state, 3)
+        _no_graph(res.samples, st2.score, st2.log_q, st2.x, st2.betas,
+                  st2.diagnostics.edge_accept_prob_sum)
 
 
 def test_float32_cast_ladder_rejected(gauss):
@@ -278,8 +294,10 @@ def test_warmup_summary_is_call_local_and_reversible_has_no_deo_prediction(gauss
              exchange="reversible")
     res = s.sample(s.initialize(), 3)
     assert "predicted_round_trip_rate" not in res.diagnostics
-    _, info = s.warmup(res.state, 2)
-    assert info["n_sweeps"] == 2
+    _, info = s.warmup(res.state, 40)  # long enough that every edge is attempted
+    assert info["n_sweeps"] == 40
+    assert torch.isfinite(info["edge_rejection"]).all()
+    assert "predicted_round_trip_rate" not in info
 
 
 def test_rwm_kernel_rejects_broadcasting_inputs(gauss):
@@ -289,3 +307,46 @@ def test_rwm_kernel_rejects_broadcasting_inputs(gauss):
         rwm_kernel(gauss.path(), torch.zeros(2, 2, dtype=F64), ones, ones,
                    torch.ones(2, 1, dtype=F64), ones, torch.ones(2, 2, dtype=F64),
                    torch.zeros(2, 2, dtype=F64), ones)
+
+
+@pytest.mark.parametrize("parity", [0, 1])
+def test_reference_refresh_validation_isolated(parity):
+    """One supplied-randomness sweep: a broken refresh is counted on either
+    parity (exchange may not even touch slot 0), while a legitimate
+    target-zero refresh (finite log_q, score -inf) raises no counter."""
+    from nrptorch import sweep_kernel
+    from nrptorch.sampler import SweepRandomness
+    ref = DiagNormalReference(torch.zeros(1, dtype=F64), torch.ones(1, dtype=F64))
+
+    def log_ref(x):  # broken for x > 5
+        lp = ref.log_prob(x)
+        return torch.where(x[:, 0] > 5, torch.full_like(lp, math.nan), lp)
+
+    def loglik(x):  # target zero for x < -5
+        return torch.where(x[:, 0] < -5, torch.full_like(x[:, 0], -math.inf), -0.5 * x[:, 0] ** 2)
+
+    path = GeometricPath(log_ref, ref.sample, log_likelihood=loglik)
+    s = NRPT(path, RandomWalkMH(0.1), n_temperatures=3, n_ladders=2, n_local_steps=0, dtype=F64,
+             nonfinite="raise")
+    st = s.initialize(torch.zeros(2, 3, 1, dtype=F64))
+    P = s.pairs[parity].numel()
+    lu = torch.full((2, P), -math.inf, dtype=F64)  # accept every finite swap
+    good = sweep_kernel(path, s.explorer, st, SweepRandomness(
+        parity, torch.tensor([[-6.0], [0.0]], dtype=F64), (), lu), s.pairs)
+    d = good.diagnostics
+    assert int(d.nonfinite_reference) == 0 and int(d.nonfinite_exchange) == 0
+    assert good.score[0, 0] == -math.inf  # target-zero draw stays at the reference
+    s._check_nonfinite(good)
+    bad = sweep_kernel(path, s.explorer, st, SweepRandomness(
+        parity, torch.tensor([[6.0], [0.0]], dtype=F64), (), lu), s.pairs)
+    assert int(bad.diagnostics.nonfinite_reference) == 1
+    assert int(bad.diagnostics.nonfinite_exchange) == (1 if parity == 0 else 0)
+    assert bad.x[0, 0, 0] == 6.0 and torch.isfinite(bad.log_q[:, 1:]).all()
+    with pytest.raises(NonFiniteError, match="reference"):
+        s._check_nonfinite(bad)
+
+
+def test_cpu_indexed_device_accepted(gauss):
+    s = NRPT(gauss.path(), RandomWalkMH(0.5), n_temperatures=3, n_ladders=2, device="cpu:0",
+             dtype=F64)
+    s.sample(s.initialize(), 2)

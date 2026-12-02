@@ -71,7 +71,7 @@ class GeometricPath:
                              f"{getattr(x, 'shape', type(x))}")
         dev = torch.device(device)
         if x.dtype != dtype or x.device.type != dev.type or (
-                dev.index is not None and x.device.index != dev.index):
+                dev.type != "cpu" and dev.index is not None and x.device.index != dev.index):
             raise ShapeError(f"sample_reference returned {x.dtype}/{x.device}, "
                              f"expected {dtype}/{device}")
         return x

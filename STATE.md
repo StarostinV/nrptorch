@@ -14,7 +14,8 @@ wired via `core.sshCommand`). Nested in llmlib, gitignored there.
 | item | state | next |
 |---|---|---|
 | M0 scalar ref + vectorized exchange | done 2026-12-02 | - |
-| M1 fixed-grid RWM NRPT, CPU/GPU, checkpoint | done 2026-12-02, 62 tests | codex round 2 on fixes |
+| M1 fixed-grid RWM NRPT, CPU/GPU, checkpoint | done 2026-12-02, 65 tests | codex round 3 on round-2 fixes |
+| codex round 2 (2026-12-02) | A/C/D confirmed; 1 BLOCKING fixed (graph via draw_randomness, x0, betas, step); cpu:0 regression fixed; test gaps 3-6 closed | - |
 | codex round 1 (2026-12-02) | 2 BLOCKING fixed (unchecked reference refresh; autograd graph across sweeps), non-blocking 3-8 fixed, 9 partly (full-covariance + 4th-moment invariance, log_target Gaussian route, quantiles) | log: reviews/ (untracked) |
 | M2 schedule adaptation, step tuning | not started | needs go-ahead |
 

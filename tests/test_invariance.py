@@ -40,7 +40,12 @@ def test_product_law_preserved(gauss, K, L, n_sweeps):
     zz = c / sig.diagonal().sqrt()
     z4 = ((zz ** 4).mean(0) - 3) / math.sqrt(96 / B)
     # ~ (KD)^2/2 + 2KD statistics; |z| < 5 keeps the family-wise false alarm < 1e-4
-    zmax = max(float(zm.abs().max()), float(zc.triu().abs().max()), float(z4.abs().max()))
+    # mixed fourth moments E[z_i^2 z_j^2] = 1 for i != j under independence (var 8/B)
+    m22 = (zz ** 2).T @ (zz ** 2) / B
+    off = ~torch.eye(K * D, dtype=torch.bool)
+    z22 = (m22[off] - 1) / math.sqrt(8 / B)
+    zmax = max(float(zm.abs().max()), float(zc.triu().abs().max()), float(z4.abs().max()),
+               float(z22.abs().max()))
     assert zmax < 5.0, zmax
     # swaps must actually have happened for this to test the exchange
     assert int(st.diagnostics.edge_accepts.sum()) > 0.1 * B
