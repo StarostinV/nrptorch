@@ -44,3 +44,8 @@ def test_large_valid_covariance_and_unrepresentable_mean():
     far.log_prob(torch.zeros(1, 1, dtype=F64))
     with pytest.raises(ValueError, match="mean is not representable"):
         far.sample(2, generator=torch.Generator(), device="cpu", dtype=torch.float32)
+
+
+def test_subnormal_covariance_is_kept():
+    q = MultivariateNormalReference(torch.zeros(1, dtype=F64), torch.tensor([[5e-324]], dtype=F64))
+    assert float(q.chol[0, 0]) > 0

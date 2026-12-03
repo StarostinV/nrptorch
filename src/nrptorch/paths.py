@@ -176,7 +176,8 @@ class MultivariateNormalReference:
         scale = float(cov64.abs().max())
         if float((cov64 - cov64.T).abs().max()) > 1e-10 * scale:  # relative to the covariance's size
             raise ValueError("cov must be symmetric")
-        self.chol = torch.linalg.cholesky(0.5 * cov64 + 0.5 * cov64.T)  # overflow-safe; raises if not PD
+        # exactly symmetric without arithmetic (no overflow, no underflow of subnormal entries)
+        self.chol = torch.linalg.cholesky(torch.tril(cov64) + torch.tril(cov64, -1).T)  # raises if not PD
         self.loc, self.cov, self.dim = loc, cov, loc.shape[0]
         self._const = float(-(self.chol.diagonal().log().sum() + 0.5 * self.dim * math.log(2 * math.pi)))
         self._cache: dict = {}
