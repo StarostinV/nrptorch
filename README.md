@@ -70,7 +70,7 @@ diagnostics.
 
 ## Benchmarks
 
-All numbers: RTX 3060, float32, same number of target-density evaluations per sweep
+Unless stated otherwise: RTX 3060, float32, same number of target-density evaluations per sweep
 for every method (NRPT and reversible PT: B ladders × K temperatures; untempered RWM:
 B·K chains), 4096 warmup + 8192 production sweeps, 3 seeds. Every target has an exact
 or analytic ground truth. Code: [`benchmarks/`](https://github.com/StarostinV/nrptorch/tree/main/benchmarks); raw records:
@@ -89,7 +89,8 @@ theory assumes), measurements (dots, 3 seeds × 16 ladders) sit on the theoretic
 curves (dashed). Right: with the library's random-walk moves, reversible PT still
 follows its curve, while NRPT approaches its limit more slowly because consecutive
 energies are correlated; at K = 257 it reaches 0.090 of the 0.101 limit, against 0.002
-for reversible PT. Script: [`benchmarks/lambda_convergence.py`](https://github.com/StarostinV/nrptorch/blob/main/benchmarks/lambda_convergence.py);
+for reversible PT (CPU, float64, 4096 adaptive warmup sweeps, then burn-in until every
+replica has visited the reference). Script: [`benchmarks/lambda_convergence.py`](https://github.com/StarostinV/nrptorch/blob/main/benchmarks/lambda_convergence.py);
 figure: `python docs/figures/make_lambda_figure.py`.
 
 ![Mode-weight error](https://raw.githubusercontent.com/StarostinV/nrptorch/main/docs/figures/fig_mode_weights.png)
