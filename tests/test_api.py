@@ -35,7 +35,7 @@ def test_conjugate_posterior_and_evidence_with_torch_prior():
     ess = min(c["ess_bulk"] for c in res.coordinate_summary.values())
     assert torch.allclose(x.mean(0), torch.full((D,), mean, dtype=F64), atol=5 * sd / math.sqrt(ess))
     assert torch.allclose(x.std(0), torch.full((D,), sd, dtype=F64), rtol=0.05)
-    assert abs(res.log_evidence - logz) < 5 * res.diagnostics["log_evidence_se"] + 0.02
+    assert abs(res.log_evidence - logz) < 5 * res.evidence.mcse + 0.02
     assert res.warnings == []
     s = res.summary()
     assert set(s["coordinates"]) == {"x[0]", "x[1]", "x[2]"} and s["warnings"] == []
@@ -51,7 +51,7 @@ def test_log_target_with_reference_and_nrptorch_reference():
     mean, sd, logz = conjugate(D)
     assert abs(float(res.samples.mean()) - mean) < 0.05
     # log_target = log prior + log L is normalized like the posterior numerator: log Z is the same
-    assert abs(res.log_evidence - logz) < 5 * res.diagnostics["log_evidence_se"] + 0.02
+    assert abs(res.log_evidence - logz) < 5 * res.evidence.mcse + 0.02
 
 
 def test_reproducible_and_explorer_name_equals_object():
@@ -110,7 +110,7 @@ def test_ensemble_explorer_by_name():
     res = nrptorch.sample(gauss_ll(), prior, explorer="stretch", n_samples=500, warmup=256,
                           n_temperatures=8, dtype=F64, seed=0, warn=False)
     assert res.samples.shape == (500, 16, 2)  # W = 2D = 4 walkers, 4 ensembles
-    assert res.units.shape == (500, 4, 2) and res.diagnostics["log_evidence_units"].shape == (4,)
+    assert res.units.shape == (500, 4, 2) and res.evidence.log_z_units["ss"].shape == (4,)
 
 
 def test_to_arviz():
@@ -121,3 +121,39 @@ def test_to_arviz():
     idata = res.to_arviz(names=["a", "b"])
     assert set(idata.posterior.data_vars) == {"a", "b"}
     assert idata.posterior["a"].shape == (8, 100)
+
+
+def test_review_r1_api_fixes():
+    ll = gauss_ll()
+    p1 = torch.distributions.Normal(torch.zeros(1, dtype=F64), 2.0)
+    # DE needs >= 4 walkers: a 1-D prior must not default to W = 2D = 2
+    res = nrptorch.sample(ll, p1, explorer="de", n_samples=100, warmup=64, n_temperatures=4,
+                          dtype=F64, warn=False)
+    assert res.samples.shape[1] == 16 and res.units.shape[1] == 4
+    # ensemble detection by the explorer's contract: a Mixture containing a stretch move
+    from nrptorch import Mixture, RandomWalkMH, StretchMove
+    p2 = torch.distributions.Normal(torch.zeros(2, dtype=F64), 2.0)
+    mix = Mixture([(StretchMove(), 1.0), (RandomWalkMH(0.5), 1.0)])
+    res = nrptorch.sample(ll, p2, explorer=mix, ensemble_size=4, n_samples=100, warmup=64,
+                          n_temperatures=4, dtype=F64, warn=False)
+    assert res.units.shape[1] == 4
+    # duplicate names rejected before sampling; bad counts rejected
+    with pytest.raises(ValueError, match="distinct"):
+        nrptorch.sample(ll, p2, names=["a", "a"])
+    for kw in (dict(n_ladders=0), dict(warmup=-1), dict(n_samples=0), dict(thin=10, n_samples=5)):
+        with pytest.raises(ValueError):
+            nrptorch.sample(ll, p2, **kw)
+
+
+def test_nan_diagnostics_are_not_hidden():
+    from nrptorch.api import _warnings
+    coords = {"ok": dict(rhat=1.0, ess_bulk=500.0), "bad": dict(rhat=float("nan"), ess_bulk=float("nan"))}
+    w = " ".join(_warnings({}, coords, 4))
+    assert "R-hat" in w and "ESS" in w
+
+
+def test_nested_distribution_device():
+    ref = nrptorch.TorchDistributionReference(
+        torch.distributions.Independent(torch.distributions.Normal(torch.zeros(3, device="meta"), 1.0,
+                                                                validate_args=False), 1, validate_args=False))
+    assert ref._device().type == "meta"

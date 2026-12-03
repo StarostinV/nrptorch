@@ -75,9 +75,19 @@ class TorchDistributionReference:
         return x.reshape(n, self.D).to(device=device, dtype=dtype)
 
     def _device(self):
-        for v in vars(self.dist).values():
-            if isinstance(v, Tensor):
-                return v.device
+        """Device of the first tensor parameter anywhere in the distribution tree (wrappers such
+        as Independent keep their parameters in base_dist)."""
+        seen, stack = set(), [self.dist]
+        while stack:
+            d = stack.pop()
+            if id(d) in seen:
+                continue
+            seen.add(id(d))
+            for v in vars(d).values():
+                if isinstance(v, Tensor):
+                    return v.device
+                if isinstance(v, torch.distributions.Distribution):
+                    stack.append(v)
         return torch.device("cpu")
 
 
@@ -98,9 +108,6 @@ def _dimension(ref, device, dtype) -> int:
 
 
 # ---------------------------------------------------------------------------- explorers
-ENSEMBLE_EXPLORERS = ("stretch", "de")
-
-
 def make_explorer(name: str, D: int, n_leapfrog: int = 8):
     """Explorer by name with its default initial step size (adaptation tunes it)."""
     from .ensemble import DEMove, StretchMove
@@ -139,12 +146,13 @@ class Result:
     warmup_info: dict = field(default_factory=dict)
     coordinate_summary: dict = field(default_factory=dict)
     units: Optional[Tensor] = None
+    evidence: Any = None  # nrptorch.evidence.EvidenceResult
 
     @property
     def log_evidence(self) -> float:
-        """Forward stepping-stone estimate of log Z (log marginal likelihood when the reference is
-        the prior). See ``log_evidence_backward`` / ``log_evidence_se`` in ``diagnostics``."""
-        return self.diagnostics["log_evidence"]
+        """Primary log-evidence estimate (stepping stone): log Z, the log marginal likelihood when
+        the reference is the prior. All estimators and their MCSEs: ``result.evidence``."""
+        return self.evidence.log_z
 
     def summary(self) -> dict:
         """Run-level and per-coordinate summary (mean, sd, ess_bulk, ess_tail, rhat)."""
@@ -158,9 +166,11 @@ class Result:
             barrier_estimate=d.get("barrier_estimate"),
             max_edge_rejection=float(torch.nan_to_num(d["edge_rejection"], nan=0.0).max())
             if "edge_rejection" in d else None,
-            log_evidence=d.get("log_evidence"),
-            log_evidence_backward=d.get("log_evidence_backward"),
-            log_evidence_se=d.get("log_evidence_se"),
+            log_evidence=self.evidence.log_z if self.evidence else None,
+            log_evidence_mcse=self.evidence.mcse if self.evidence else None,
+            log_evidence_estimators={k: (getattr(self.evidence, "log_z_" + k), getattr(self.evidence, "mcse_" + k))
+                                     for k in ("ss", "ss_reverse", "ti", "ti_corrected")}
+            if self.evidence else {},
             coordinates=coords,
             warnings=list(self.warnings),
         )
@@ -172,8 +182,8 @@ class Result:
                  f"  round trips / sweep / ladder: {s['round_trip_rate']:.4g}   "
                  f"barrier estimate: {s['barrier_estimate']:.3g}   "
                  f"max swap rejection: {s['max_edge_rejection']:.3g}",
-                 f"  log evidence: {s['log_evidence']:.4f} (backward {s['log_evidence_backward']:.4f}, "
-                 f"se {s['log_evidence_se']:.2g})",
+                 "  log evidence: " + ", ".join(f"{k} {v:.4f} ± {e:.2g}" for k, (v, e)
+                                                in s["log_evidence_estimators"].items()),
                  "  coordinate        mean        sd   ess_bulk   rhat"]
         for name, c in s["coordinates"].items():
             lines.append(f"  {name:<12} {c['mean']:>10.4g} {c['sd']:>9.4g} {c['ess_bulk']:>10.1f} "
@@ -199,14 +209,16 @@ class Result:
         return az.from_dict({"posterior": post})  # ArviZ >= 1.0 (DataTree)
 
 
-def _warnings(diag: dict, coords: dict, n_units: int) -> list:
+def _warnings(diag: dict, coords: dict, n_units: int, evidence=None) -> list:
     out = []
     if n_units >= 2 and coords:
-        rh = max(c["rhat"] for c in coords.values())
+        rhats = [c["rhat"] for c in coords.values()]
+        esss = [c["ess_bulk"] for c in coords.values()]
+        rh = float("nan") if any(not math.isfinite(r) for r in rhats) else max(rhats)
         if not math.isfinite(rh) or rh > RHAT_MAX:
             out.append(f"R-hat up to {rh:.3g} (> {RHAT_MAX}): independent ladders disagree; run longer "
                        f"or check for modes the ladders have not all visited")
-        ess = min(c["ess_bulk"] for c in coords.values())
+        ess = float("nan") if any(not math.isfinite(e) for e in esss) else min(esss)
         if not math.isfinite(ess) or ess < ESS_MIN:
             out.append(f"bulk ESS as low as {ess:.0f} (< {ESS_MIN:.0f}): too few effective draws for "
                        f"stable estimates")
@@ -225,15 +237,16 @@ def _warnings(diag: dict, coords: dict, n_units: int) -> list:
         if float(r.max()) > EDGE_REJECTION_MAX:
             out.append(f"swap rejection reaches {float(r.max()):.2f} on some pair of neighbouring "
                        f"temperatures (> {EDGE_REJECTION_MAX}): add temperatures")
-    lf, lb, se = (diag.get(k) for k in ("log_evidence", "log_evidence_backward", "log_evidence_se"))
-    if lf is not None and lb is not None:
-        if not (math.isfinite(lf) and math.isfinite(lb)):
+    if evidence is not None:
+        lf, lr, se = evidence.log_z_ss, evidence.log_z_ss_reverse, evidence.mcse_ss
+        if not math.isfinite(lf):
             out.append("the log-evidence estimate is not finite")
-        else:
-            tol = max(1.0, 3.0 * se) if se is not None and math.isfinite(se) else 1.0
-            if abs(lf - lb) > tol:
-                out.append(f"forward and backward log-evidence estimates differ by {abs(lf - lb):.3g} "
-                           f"(> {tol:.3g}): add temperatures or sweeps before trusting log Z")
+        elif math.isfinite(lr):  # reverse SS is unavailable under support mismatch
+            tol = max(1.0, 3.0 * se) if math.isfinite(se) else 1.0
+            if abs(lf - lr) > tol:
+                out.append(f"forward and reverse stepping-stone log-evidence differ by {abs(lf - lr):.3g} "
+                           f"(> {tol:.3g}): poor overlap between neighbouring temperatures or too few "
+                           f"sweeps; add temperatures or sweeps before trusting log Z")
     return out
 
 
@@ -268,15 +281,24 @@ def sample(log_likelihood: Optional[Callable[[Tensor], Tensor]] = None,
     an object with ``log_prob(x)`` and ``sample(n, *, generator, device, dtype)`` such as
     :class:`nrptorch.DiagNormalReference`. ``log_likelihood`` / ``log_target``: (N, D) -> (N,).
 
-    ``explorer``: 'rwm', 'mala', 'hmc', 'stretch', 'de', or an explorer object. The ensemble
-    explorers ('stretch', 'de') couple ``ensemble_size`` ladders per ensemble (default 2D,
-    which must be even); ``n_ladders`` then defaults to 4 ensembles.
+    ``explorer``: 'rwm', 'mala', 'hmc', 'stretch', 'de', or an explorer object. Ensemble
+    explorers (``explorer.ensemble`` true, e.g. 'stretch', 'de' or a Mixture containing one) couple
+    ``ensemble_size`` ladders per ensemble (default max(2D, 4)); ``n_ladders`` then defaults to
+    4 ensembles.
 
     Warmup adapts the ladder, step sizes and preconditioner (``adaptation`` overrides the
     defaults); ``n_samples`` production sweeps follow, keeping every ``thin``-th cold draw.
     Diagnostics that indicate an untrustworthy run are collected in ``Result.warnings`` and,
     with ``warn=True``, also issued as Python warnings.
     """
+    for name_, v, lo in (("n_samples", n_samples, 1), ("warmup", warmup, 0), ("thin", thin, 1),
+                         ("n_temperatures", n_temperatures, 2), ("n_local_steps", n_local_steps, 1)):
+        if int(v) != v or v < lo:
+            raise ValueError(f"{name_} must be an integer >= {lo}, got {v!r}")
+    if n_ladders is not None and n_ladders < 1:
+        raise ValueError(f"n_ladders must be >= 1, got {n_ladders!r}")
+    if thin > n_samples:
+        raise ValueError("thin > n_samples would keep no draws")
     if (log_likelihood is None) == (log_target is None):
         raise ValueError("pass exactly one of log_likelihood (with prior) or log_target (with reference)")
     if log_likelihood is not None:
@@ -288,18 +310,19 @@ def sample(log_likelihood: Optional[Callable[[Tensor], Tensor]] = None,
             raise ValueError("log_target needs reference= (and no prior=)")
         ref = _as_reference(reference)
     D = _dimension(ref, device, dtype)
+    names = list(names) if names is not None else [f"x[{j}]" for j in range(D)]
+    if len(names) != D or len(set(names)) != D:
+        raise ValueError(f"names must be {D} distinct strings, got {names!r}")
     path = GeometricPath(ref.log_prob, ref.sample, log_likelihood=log_likelihood, log_target=log_target)
 
-    is_ensemble = (explorer in ENSEMBLE_EXPLORERS) if isinstance(explorer, str) \
-        else getattr(explorer, "name", None) in ENSEMBLE_EXPLORERS
     ex = make_explorer(explorer, D, n_leapfrog) if isinstance(explorer, str) else explorer
-    if is_ensemble:
-        W = ensemble_size or 2 * D
-        B = n_ladders or 4 * W
+    if getattr(ex, "ensemble", False):  # the explorer's own contract (also mixtures with an ensemble move)
+        W = ensemble_size if ensemble_size is not None else max(2 * D, 4)
+        B = n_ladders if n_ladders is not None else 4 * W
     else:
         if ensemble_size is not None:
             raise ValueError("ensemble_size applies only to the ensemble explorers 'stretch' and 'de'")
-        W, B = None, (n_ladders or 8)
+        W, B = None, (n_ladders if n_ladders is not None else 8)
 
     sampler = NRPT(path, ex, n_temperatures=n_temperatures, n_ladders=B, n_local_steps=n_local_steps,
                    device=device, dtype=dtype, seed=seed, ensemble_size=W)
@@ -310,18 +333,16 @@ def sample(log_likelihood: Optional[Callable[[Tensor], Tensor]] = None,
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # the < 4 units warning is reported in Result.warnings
         units = res.independent_units()
-    names = list(names) if names is not None else [f"x[{j}]" for j in range(D)]
-    if len(names) != D:
-        raise ValueError(f"names has {len(names)} entries, the dimension is {D}")
     n_units, S = units.shape[1], units.shape[0]
     coords = {}
     if n_units >= 2 and S >= 4:
         per = dg.summarize(units, names)
         coords = {n: dict(ess_bulk=per[n]["ess_bulk"], ess_tail=per[n]["ess_tail"], rhat=per[n]["rhat"])
                   for n in names}
-    flags = _warnings(res.diagnostics, coords, n_units)
+    flags = _warnings(res.diagnostics, coords, n_units, res.evidence)
     if warn:
         for f in flags:
             warnings.warn(f, RuntimeWarning, stacklevel=2)
     return Result(samples=res.samples, diagnostics=res.diagnostics, warnings=flags, sampler=sampler,
-                  state=res.state, warmup_info=winfo, coordinate_summary=coords, units=units)
+                  state=res.state, warmup_info=winfo, coordinate_summary=coords, units=units,
+                  evidence=res.evidence)

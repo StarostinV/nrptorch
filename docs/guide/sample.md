@@ -41,8 +41,9 @@ during warmup, custom adaptation rounds, or grouped targets.
 | Attribute | Content |
 |---|---|
 | `samples` | `(S, n_ladders, D)` draws at the target temperature |
-| `log_evidence` | forward stepping-stone estimate of log Z |
-| `diagnostics` | the sampler's summary of the production sweeps: round trips, swap rejection per pair of temperatures, barrier, log-evidence (forward, backward, standard error, per unit), non-finite counts |
+| `log_evidence` | the primary estimate of log Z (stepping stone) |
+| `evidence` | all four log-evidence estimators with their MCSEs (see [Log-evidence](evidence.md)) |
+| `diagnostics` | the sampler's summary of the production sweeps: round trips, swap rejection per pair of temperatures, barrier, non-finite counts |
 | `coordinate_summary` | per coordinate: bulk and tail ESS, R-hat across independent units |
 | `summary()` / `print(result)` | the run-level numbers, a per-coordinate table and the warnings |
 | `warnings` | the list below; empty when nothing applies |
@@ -63,7 +64,7 @@ to `Result.warnings` and, unless `warn=False`, is also issued as a Python
 | round-trip rate | = 0 | no replica travelled from the reference to the target and back |
 | swap rejection on some pair of temperatures | > 0.9 (`EDGE_REJECTION_MAX`) | the ladder is too coarse there: add temperatures |
 | non-finite densities | > 0 | NaN or +inf densities were met and rejected |
-| forward and backward log-evidence differ | by more than max(1, 3 × standard error) | the evidence estimate is not yet reliable |
+| forward and reverse stepping stone differ | by more than max(1, 3 × MCSE) | poor overlap between temperatures or too few sweeps: the evidence estimate is not yet reliable |
 
 No warning does not prove convergence. R-hat and ESS cannot detect a mode that
 no ladder has visited (see [Diagnostics](diagnostics.md)).

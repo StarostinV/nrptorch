@@ -80,6 +80,8 @@ class SampleResult:
     diagnostics: dict  # host summary for this call's sweeps
     ensemble_size: Optional[int] = None  # W when an ensemble explorer couples blocks of W ladders
     n_groups: int = 1  # G targets; units of different groups sample different targets
+    evidence: Any = None  # EvidenceResult of this call (None for zero sweeps)
+    evidence_stats: Any = None  # EvidenceAccumulator: merge across calls, then .result(G, W)
 
     def independent_units(self) -> Tensor:
         """Draws of mutually independent units for R-hat/ESS: the samples themselves, or with an
@@ -400,10 +402,12 @@ class NRPT:
         not depend on how a run is split into calls or resumed).
 
         Diagnostics in the result cover this call only; the returned state
-        keeps accumulating (reset with ``reset_diagnostics``). They include the
-        stepping-stone log-evidence of this call's sweeps (``log_evidence``,
-        ``log_evidence_backward``, ``log_evidence_se``, ``log_evidence_units``; see
-        ``nrptorch.evidence``): all sweeps are used, regardless of ``thin``.
+        keeps accumulating (reset with ``reset_diagnostics``).
+
+        ``result.evidence`` holds the log-evidence estimates of this call's sweeps (stepping
+        stone forward/reverse, thermodynamic integration plain/corrected; see
+        ``nrptorch.evidence``), using every sweep regardless of ``thin``;
+        ``result.evidence_stats`` the underlying statistics, mergeable across calls.
         """
         if thin < 1:
             raise ValueError("thin must be >= 1")
@@ -412,19 +416,20 @@ class NRPT:
         S = (i0 + n_sweeps) // thin - i0 // thin
         out = torch.empty(S, B, D, dtype=self.dtype, device=store_device or self.device)
         before = state.diagnostics
-        ev = EvidenceAccumulator(state)
+        ev = EvidenceAccumulator.from_state(state)
         s = 0
         for _ in range(n_sweeps):
             state = self.sweep(state)
-            ev.update(state)
+            ev.update(state.score)
             if state.sweep_index % thin == 0:
                 out[s].copy_(state.x[:, -1])
                 s += 1
         self._check_nonfinite(state)
         diag = _diff_diagnostics(state.diagnostics, before).summary(self.exchange)
-        diag.update(ev.summary(self.G, self.W))
         return SampleResult(samples=out, state=state, diagnostics=diag,
-                            ensemble_size=self.W, n_groups=self.G)
+                            ensemble_size=self.W, n_groups=self.G,
+                            evidence=ev.result(self.G, self.W) if n_sweeps > 0 else None,
+                            evidence_stats=ev)
 
     def reset_diagnostics(self, state: NRPTState) -> NRPTState:
         B, K, _ = state.shape
