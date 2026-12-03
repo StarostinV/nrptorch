@@ -427,9 +427,14 @@ def test_fixed_and_unused_steps_stay_exact(dtype):
     st, _ = s.warmup(st0, 200, adaptation=AdaptationConfig(adapt_precond=False))
     assert torch.equal(st.step_size[:, 0], st0.step_size[:, 0])
     assert torch.equal(st.step_size[:, 2], st0.step_size[:, 2])
-    # with preconditioner rounds the fixed move still keeps its value
-    st, _ = s.warmup(st0, 300, adapt_schedule=True, adapt_local=True)
+    # with preconditioner rounds (and their step resets) the fixed move still keeps its value
+    st, info = s.warmup(st0, 600, adapt_schedule=True, adapt_local=True)
+    assert len(info["rounds"]) >= 2
     assert torch.equal(st.step_size[:, 0], st0.step_size[:, 0])
+    # the never-chosen component is reported as never attempted, not as always rejected
+    u = Untempered(path, ex, n_chains=32, dtype=dtype, seed=1)
+    _, info = u.warmup(u.initialize(), 300, adapt_local=True)
+    assert torch.isnan(info["final_round"]["component_accept"][0, 2])
 
 
 def test_checkpoints_reject_different_tuning(gauss):
@@ -445,6 +450,8 @@ def test_checkpoints_reject_different_tuning(gauss):
         s1 = make(RandomWalkMH(0.5))
         with pytest.raises(ValueError, match="tuning"):
             make(RandomWalkMH(0.5, target_accept=0.4)).restore(s1.checkpoint(s1.initialize()))
+        with pytest.raises(ValueError, match="tuning"):  # adapt alone
+            make(RandomWalkMH(0.5, adapt=False)).restore(s1.checkpoint(s1.initialize()))
 
 
 @pytest.mark.parametrize("kind,expected", [("cycle", 32), ("mixture", 16), ("single", 16)])
@@ -490,6 +497,10 @@ def test_degenerate_ensemble_start_is_rejected():
     # a non-ensemble component can leave the span: allowed
     mix = Mixture([(DEMove(), 0.5), (RandomWalkMH(0.5), 0.5)])
     Untempered(cg.path(), mix, n_chains=8, ensemble_size=8, dtype=F64).initialize(torch.zeros(8, 2, dtype=F64))
+    # ... unless it is never chosen
+    dead = Mixture([(DEMove(), 1.0), (RandomWalkMH(0.5), 0.0)])
+    with pytest.raises(ValueError, match="affine span"):
+        Untempered(cg.path(), dead, n_chains=8, ensemble_size=8, dtype=F64).initialize(torch.zeros(8, 2, dtype=F64))
 
 
 def test_independent_units_warn_per_group():
@@ -502,4 +513,10 @@ def test_independent_units_warn_per_group():
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
         assert res.independent_units().shape == (3, 4, 2)
+    assert any("per target" in str(x.message) for x in w)
+    # NRPT passes its group count too
+    s = NRPT(path, DEMove(), n_temperatures=3, n_ladders=16, n_groups=2, ensemble_size=4, dtype=F64)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        s.sample(s.initialize(), 2).independent_units()
     assert any("per target" in str(x.message) for x in w)

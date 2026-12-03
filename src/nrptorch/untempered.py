@@ -176,7 +176,9 @@ class Untempered:
         component is an ensemble move, an ensemble that starts in a lower-dimensional span can
         never leave it (DE even reports acceptance 1): reject such starts."""
         comps = getattr(self.explorer, "components", [self.explorer])
-        if self.W is None or not all(getattr(c, "ensemble", False) for c in comps):
+        weights = getattr(self.explorer, "weights", [1.0] * len(comps))  # Cycle: every component runs
+        live = [c for c, w in zip(comps, weights) if w > 0]
+        if self.W is None or not all(getattr(c, "ensemble", False) for c in live):
             return
         D = x.shape[1]
         xe = x.reshape(self.C // self.W, self.W, D).double()
