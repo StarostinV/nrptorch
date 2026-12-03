@@ -128,6 +128,26 @@ def schedule_from_barrier(betas: Tensor, rejection: Tensor, floor: float = 1e-8,
     return new
 
 
+def masked_rm_update(step: Tensor, log_step: Tensor, attempts: Tensor, accepts: Tensor, target,
+                     gamma: float, cfg: AdaptationConfig, adapt: Tensor):
+    """One Robbins-Monro step on log step sizes, per component (trailing axis M).
+
+    Only entries with attempts this sweep and ``adapt`` True change; every other entry keeps
+    its step size exactly (no log/exp round trip). Returns (step, log_step)."""
+    acc = accepts.to(step.dtype) / attempts.clamp(min=1).to(step.dtype)
+    upd = (log_step + gamma * (acc - target)).clamp(math.log(cfg.min_step), math.log(cfg.max_step))
+    mask = (attempts > 0) & adapt
+    return torch.where(mask, upd.exp(), step), torch.where(mask, upd, log_step)
+
+
+def shrunk_variance(x_sum: Tensor, x_sq: Tensor, n: int, cfg: AdaptationConfig) -> Tensor:
+    """Coordinate variances from running sums, shrunk toward ``precond_floor`` (Stan-style)."""
+    mean = x_sum / n
+    var = (x_sq / n - mean * mean).clamp(min=0) * n / (n - 1)
+    w = n / (n + cfg.precond_prior_n)
+    return (w * var + (1 - w) * cfg.precond_floor).clamp(min=cfg.precond_floor)
+
+
 @dataclass
 class _RoundStats:
     rej_sum: Tensor
@@ -178,6 +198,7 @@ def adaptive_warmup(sampler, state: NRPTState, n_sweeps: int, cfg: AdaptationCon
                          torch.zeros(G, K, D, dtype=fd, device=dev))
         round_start = state.diagnostics
         log_step = to_g(state.step_size).log()  # (G,K) or (G,K,M)
+        step_g = to_g(state.step_size)
         for t in range(n_round):
             before = state.diagnostics
             state = sampler.sweep(state)
@@ -189,16 +210,17 @@ def adaptive_warmup(sampler, state: NRPTState, n_sweeps: int, cfg: AdaptationCon
                            / (Bg * sampler.L))  # (G,K-1)
                     log_step = torch.cat([log_step[:, :1], log_step[:, 1:] + gamma * (acc - target)], 1)
                     log_step = log_step.clamp(math.log(cfg.min_step), math.log(cfg.max_step))
+                    state = replace(state, step_size=from_g(log_step.exp()))
                 else:
                     # each component from the rows that used it this sweep; none -> no update
-                    att = (after.component_local_attempts - before.component_local_attempts)[:, 1:]
-                    acc = ((after.component_local_accepts - before.component_local_accepts)[:, 1:]
-                           .to(state.x.dtype) / att.clamp(min=1).to(state.x.dtype))  # (G,K-1,M)
-                    upd = (log_step[:, 1:] + gamma * (acc - target)).clamp(
-                        math.log(cfg.min_step), math.log(cfg.max_step))
-                    upd = torch.where((att > 0) & adapt_m, upd, log_step[:, 1:])
-                    log_step = torch.cat([log_step[:, :1], upd], 1)
-                state = replace(state, step_size=from_g(log_step.exp()))
+                    s_new, l_new = masked_rm_update(
+                        step_g[:, 1:], log_step[:, 1:],
+                        (after.component_local_attempts - before.component_local_attempts)[:, 1:],
+                        (after.component_local_accepts - before.component_local_accepts)[:, 1:],
+                        target, gamma, cfg, adapt_m)
+                    step_g = torch.cat([step_g[:, :1], s_new], 1)
+                    log_step = torch.cat([log_step[:, :1], l_new], 1)
+                    state = replace(state, step_size=from_g(step_g))
             if t >= n_discard:
                 st.rej_sum += after.group_edge_rejection_sum - before.group_edge_rejection_sum
                 st.attempts += after.group_edge_attempts - before.group_edge_attempts
@@ -237,10 +259,7 @@ def adaptive_warmup(sampler, state: NRPTState, n_sweeps: int, cfg: AdaptationCon
                 state = replace(state, betas=from_g(new_t))
                 sampler.betas = state.betas
             if cfg.adapt_precond and st.n > 1:
-                mean = st.x_sum / st.n
-                var = (st.x_sq / st.n - mean * mean).clamp(min=0) * st.n / (st.n - 1)
-                w = st.n / (st.n + cfg.precond_prior_n)
-                pre = (w * var + (1 - w) * cfg.precond_floor).clamp(min=cfg.precond_floor)  # (G,K,D)
+                pre = shrunk_variance(st.x_sum, st.x_sq, st.n, cfg)  # (G,K,D)
                 pre = torch.cat([to_g(state.precond_diag)[:, :1], pre[:, 1:].to(state.x.dtype)], 1)
                 if M == 1:
                     step = torch.full_like(state.step_size, reset_step) if adapt[0] else state.step_size

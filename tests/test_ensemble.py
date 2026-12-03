@@ -8,8 +8,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from nrptorch import (HMC, MALA, NRPT, Cycle, DEMove, DiagNormalReference, GeometricPath, Mixture,
-                      RandomWalkMH, StretchMove, Untempered, sweep_kernel)
+from conftest import GaussianModel
+from nrptorch import (HMC, MALA, NRPT, AdaptationConfig, Cycle, DEMove, DiagNormalReference, GeometricPath,
+                      Mixture, RandomWalkMH, StretchMove, Untempered, sweep_kernel)
 from nrptorch.mixture import run_local
 from scalar_reference import scalar_ensemble_local, scalar_sweep
 
@@ -73,9 +74,10 @@ def _ens_path(gauss):
 
 
 # ------------------------------------------------------- 1. kernels vs the benchmark code
-@pytest.mark.parametrize("move", ["stretch", "de"])
-def test_kernel_matches_benchmark_bitwise(gauss, move):
-    E, W, D = 6, 8, gauss.D
+@pytest.mark.parametrize("move,D", [("stretch", 2), ("de", 2), ("stretch", 3), ("de", 3)])
+def test_kernel_matches_benchmark_bitwise(move, D):
+    gauss = GaussianModel(D=D)
+    E, W = 6, 8
     path, lp = _ens_path(gauss)
     g = torch.Generator().manual_seed(3)
     x = torch.randn(E * W, D, generator=g, dtype=F64) * 1.5
@@ -244,7 +246,7 @@ def test_untempered_converges_with_adaptation(name, W):
     flat = res.samples.reshape(-1, 2)
     torch.testing.assert_close(flat.mean(0), cg.m, atol=0.06, rtol=0)
     torch.testing.assert_close(torch.cov(flat.T), cg.S, atol=0.06, rtol=0)
-    rate = info["final_round"]["component_accept"]  # (G,M) last warmup round
+    rate = info["final_round"]["component_accept"]  # (G,M) last warmup round (NaN: never attempted)
     targets = [getattr(c, "target_accept", 0.234) for c in getattr(ex, "components", [ex])]
     for m, (c, t) in enumerate(zip(getattr(ex, "components", [ex]), targets)):
         if c.adapt:
@@ -388,12 +390,116 @@ def test_independent_units_are_ensembles():
 
 def test_run_local_counts_single_explorer(gauss):
     path = gauss.path()
-    N, D = 10, gauss.D
+    N, D = 40, gauss.D
     g = torch.Generator().manual_seed(0)
     x = torch.randn(N, D, generator=g, dtype=F64)
     lq, sc = path.components(x)
     ex = RandomWalkMH()
     rands = [ex.draw(N, D, g, "cpu", F64) for _ in range(3)]
-    one = torch.ones(N, dtype=F64)
-    _, _, _, att, acc, _ = run_local(path, ex, x, lq, sc, one, one * 0.5, torch.ones(N, D, dtype=F64), rands)
-    assert att.shape == (N, 1) and (att == 3).all() and (acc <= 3).all()
+    one, pre = torch.ones(N, dtype=F64), torch.ones(N, D, dtype=F64)
+    xo, _, _, att, acc, _ = run_local(path, ex, x, lq, sc, one, one * 0.5, pre, rands)
+    y, lqy, scy, n_acc = x, lq, sc, torch.zeros(N, dtype=torch.int64)
+    for r in rands:  # the same steps by hand
+        y, lqy, scy, a, _ = ex.kernel(path, y, lqy, scy, one, one * 0.5, pre, r)
+        n_acc += a
+    assert att.shape == (N, 1) and (att == 3).all()
+    assert torch.equal(acc[:, 0], n_acc) and torch.equal(xo, y)
+    assert 0 < int(n_acc.sum()) < 3 * N
+
+
+# ------------------------------------------------------------ review round 1 (codex)
+@pytest.mark.parametrize("dtype", [torch.float32, F64])
+def test_fixed_and_unused_steps_stay_exact(dtype):
+    """adapt=False and never-chosen components keep their step size bit-exactly (no log/exp
+    round trip); 0.1 is not exactly representable, unlike 1.0."""
+    cg = CorrGauss()
+    path = GeometricPath(cg.ref.log_prob, cg.ref.sample, log_target=lambda x: cg.log_p(x.double()).to(x.dtype))
+    ex = Mixture([(RandomWalkMH(0.1, adapt=False), 0.5), (MALA(0.3), 0.5), (HMC(0.2, n_leapfrog=2), 0.0)])
+    cfg = AdaptationConfig(adapt_schedule=False, adapt_precond=False)  # no round resets for the unused one
+    u = Untempered(path, ex, n_chains=32, dtype=dtype, seed=1)
+    st0 = u.initialize()
+    st, _ = u.warmup(st0, 200, adaptation=cfg)
+    assert torch.equal(st.step_size[:, 0], st0.step_size[:, 0])
+    assert torch.equal(st.step_size[:, 2], st0.step_size[:, 2])
+    assert not torch.equal(st.step_size[:, 1], st0.step_size[:, 1])
+    s = NRPT(path, ex, n_temperatures=3, n_ladders=16, dtype=dtype, seed=1)
+    st0 = s.initialize()
+    st, _ = s.warmup(st0, 200, adaptation=AdaptationConfig(adapt_precond=False))
+    assert torch.equal(st.step_size[:, 0], st0.step_size[:, 0])
+    assert torch.equal(st.step_size[:, 2], st0.step_size[:, 2])
+    # with preconditioner rounds the fixed move still keeps its value
+    st, _ = s.warmup(st0, 300, adapt_schedule=True, adapt_local=True)
+    assert torch.equal(st.step_size[:, 0], st0.step_size[:, 0])
+
+
+def test_checkpoints_reject_different_tuning(gauss):
+    a = Mixture([(RandomWalkMH(0.5, adapt=False), 0.5), (MALA(0.3, target_accept=0.7), 0.5)])
+    b = Mixture([(RandomWalkMH(0.5), 0.5), (MALA(0.3, target_accept=0.2), 0.5)])
+    for make in (lambda e: NRPT(gauss.path(), e, n_temperatures=3, n_ladders=8, dtype=F64),
+                 lambda e: Untempered(gauss.path(), e, n_chains=8, dtype=F64)):
+        s = make(a)
+        ck = s.checkpoint(s.initialize())
+        with pytest.raises(ValueError, match="tuning"):
+            make(b).restore(ck)
+        make(a).restore(ck)
+        s1 = make(RandomWalkMH(0.5))
+        with pytest.raises(ValueError, match="tuning"):
+            make(RandomWalkMH(0.5, target_accept=0.4)).restore(s1.checkpoint(s1.initialize()))
+
+
+@pytest.mark.parametrize("kind,expected", [("cycle", 32), ("mixture", 16), ("single", 16)])
+def test_every_nonfinite_proposal_is_counted(kind, expected):
+    ref = DiagNormalReference(torch.zeros(2, dtype=F64), torch.ones(2, dtype=F64))
+
+    def log_t(x):  # finite only at the origin: every proposal is NaN
+        return torch.where((x == 0).all(-1), torch.zeros(x.shape[0], dtype=x.dtype),
+                           torch.full((x.shape[0],), float("nan"), dtype=x.dtype))
+
+    path = GeometricPath(ref.log_prob, ref.sample, log_target=log_t)
+    ex = {"cycle": Cycle([RandomWalkMH(), RandomWalkMH()]),
+          "mixture": Mixture([(RandomWalkMH(), 0.5), (RandomWalkMH(), 0.5)]),
+          "single": RandomWalkMH()}[kind]
+    u = Untempered(path, ex, n_chains=8, n_local_steps=2, dtype=F64)
+    st = u.sweep(u.initialize(torch.zeros(8, 2, dtype=F64)))
+    assert int(st.diagnostics.nonfinite_local) == expected  # 8 chains x 2 steps (x 2 components)
+    assert (st.x == 0).all()
+
+
+def test_select_call_runs_one_component_per_call():
+    cg = CorrGauss()
+    ex = Mixture([(RandomWalkMH(0.4), 0.5), (HMC(0.2, n_leapfrog=2), 0.5)], select="call")
+    u = Untempered(cg.path(), ex, n_chains=64, dtype=F64, seed=3)
+    st = u.initialize(cg.draws(64, 1))
+    for _ in range(40):
+        st = u.sweep(st)
+    att = st.diagnostics.local_attempts[0]
+    assert (att > 0).all() and (att % 64 == 0).all() and int(att.sum()) == 40 * 64
+
+
+def test_mixture_weights_survive_huge_values():
+    m = Mixture([(RandomWalkMH(), 1e308), (MALA(), 1e308)])
+    assert m.weights == [0.5, 0.5]
+    with pytest.raises(ValueError):
+        Mixture([(RandomWalkMH(), float("inf")), (MALA(), 1.0)])
+
+
+def test_degenerate_ensemble_start_is_rejected():
+    cg = CorrGauss()
+    with pytest.raises(ValueError, match="affine span"):
+        Untempered(cg.path(), DEMove(), n_chains=8, ensemble_size=8, dtype=F64).initialize(torch.zeros(8, 2, dtype=F64))
+    # a non-ensemble component can leave the span: allowed
+    mix = Mixture([(DEMove(), 0.5), (RandomWalkMH(0.5), 0.5)])
+    Untempered(cg.path(), mix, n_chains=8, ensemble_size=8, dtype=F64).initialize(torch.zeros(8, 2, dtype=F64))
+
+
+def test_independent_units_warn_per_group():
+    a, b = CorrGauss(), CorrGauss(shift=3.0)
+    ms = torch.stack([a.m, b.m])
+    path = GeometricPath(a.ref.log_prob, a.ref.sample, grouped=True,
+                         log_target=lambda x, g: -0.5 * (((x - ms.to(x)[g]) @ a.P.to(x)) * (x - ms.to(x)[g])).sum(-1))
+    u = Untempered(path, DEMove(), n_chains=16, n_groups=2, ensemble_size=4, dtype=F64)
+    res = u.sample(u.initialize(), 3)
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        assert res.independent_units().shape == (3, 4, 2)
+    assert any("per target" in str(x.message) for x in w)

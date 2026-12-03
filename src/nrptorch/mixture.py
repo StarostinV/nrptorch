@@ -16,7 +16,11 @@ trailing component axis, (..., M)), its own ``target_accept`` and ``adapt`` flag
 preconditioner is shared.
 
 Multi-component kernels take ``step`` of shape (N, M) and return
-``(x, log_q, score, accept (N, M) bool, nonfinite (N,) bool, attempted (N, M) bool)``.
+``(x, log_q, score, accept (N, M) bool, nonfinite (N,) int64 count of NaN/+inf proposals,
+attempted (N, M) bool)``.
+
+Cost note: with ``select="unit"`` each component's subset is found with ``nonzero`` (one host
+sync per component and local step); ``select="call"`` needs one sync per local step.
 """
 
 from __future__ import annotations
@@ -48,6 +52,19 @@ def component_targets(explorer) -> list[float]:
 def component_default_steps(explorer, D: int) -> list[float]:
     import math
     return [c.default_step(D) if hasattr(c, "default_step") else 2.38 / math.sqrt(D)
+            for c in components(explorer)]
+
+
+def tuning_signature(explorer) -> list[dict]:
+    """Per-component warmup settings (adapt flag, acceptance target). They do not change the
+    transition, but they change what a resumed warmup does, so checkpoints record them."""
+    return [dict(adapt=a, target_accept=t)
+            for a, t in zip(component_adapt(explorer), component_targets(explorer))]
+
+
+def historical_tuning(explorer) -> list[dict]:
+    """Settings every explorer had before ``adapt``/``target_accept`` existed (checkpoint v5)."""
+    return [dict(adapt=True, target_accept=float(getattr(type(c), "target_accept", 0.234)))
             for c in components(explorer)]
 
 
@@ -97,8 +114,9 @@ class Mixture(_Combined):
             raise ValueError("Mixture takes [(explorer, weight), ...]")
         super().__init__([k for k, _ in kernels])
         w = torch.as_tensor([float(w) for _, w in kernels], dtype=torch.float64)
-        if not (w >= 0).all() or float(w.sum()) <= 0 or not torch.isfinite(w).all():
+        if not torch.isfinite(w).all() or not (w >= 0).all() or float(w.max()) <= 0:
             raise ValueError("mixture weights must be nonnegative, finite and not all zero")
+        w = w / w.max()
         if select not in ("unit", "call"):
             raise ValueError("select must be 'unit' or 'call'")
         self.weights = (w / w.sum()).tolist()
@@ -130,15 +148,23 @@ class Mixture(_Combined):
         M = self.n_components
         if step.shape != (N, M):
             raise ValueError(f"Mixture: step has shape {tuple(step.shape)}, expected {(N, M)}")
+        if self.select == "call":  # one component for every row: run it on the full batch
+            m = int(choice[0])
+            c = self.components[m]
+            x, log_q, score, a, b = self._call(c, path, x, log_q, score, beta, step[:, m], precond_diag,
+                                               comp_rand[m], group, layout)
+            accept = torch.zeros(N, M, dtype=torch.bool, device=x.device)
+            attempted = torch.zeros(N, M, dtype=torch.bool, device=x.device)
+            accept[:, m] = a
+            attempted[:, m] = True
+            return x, log_q, score, accept, b.to(torch.int64), attempted
         if self.ensemble:
             unit_rows = ensemble_rows(layout, x.device)  # (U,W)
         else:
             unit_rows = torch.arange(N, device=x.device)[:, None]
-        if self.select == "call":
-            choice = choice.expand(unit_rows.shape[0])
         accept = torch.zeros(N, M, dtype=torch.bool, device=x.device)
         attempted = torch.zeros(N, M, dtype=torch.bool, device=x.device)
-        nonfinite = torch.zeros(N, dtype=torch.bool, device=x.device)
+        nonfinite = torch.zeros(N, dtype=torch.int64, device=x.device)
         for m, c in enumerate(self.components):
             units = (choice == m).nonzero().squeeze(1)
             if units.numel() == 0:
@@ -158,7 +184,7 @@ class Mixture(_Combined):
             score = score.index_copy(0, rows, scr)
             accept[rows, m] = a
             attempted[rows, m] = True
-            nonfinite[rows] = b
+            nonfinite[rows] = b.to(torch.int64)
         return x, log_q, score, accept, nonfinite, attempted
 
 
@@ -184,12 +210,12 @@ class Cycle(_Combined):
         if step.shape != (N, M):
             raise ValueError(f"Cycle: step has shape {tuple(step.shape)}, expected {(N, M)}")
         accept = torch.zeros(N, M, dtype=torch.bool, device=x.device)
-        nonfinite = torch.zeros(N, dtype=torch.bool, device=x.device)
+        nonfinite = torch.zeros(N, dtype=torch.int64, device=x.device)
         for m, c in enumerate(self.components):
             x, log_q, score, a, b = self._call(c, path, x, log_q, score, beta, step[:, m],
                                                precond_diag, rand[m], group, layout)
             accept[:, m] = a
-            nonfinite = nonfinite | b
+            nonfinite = nonfinite + b  # every component's failed proposals count
         return x, log_q, score, accept, nonfinite, torch.ones_like(accept)
 
 

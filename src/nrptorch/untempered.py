@@ -21,8 +21,9 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from .adaptation import AdaptationConfig
-from .mixture import component_adapt, component_default_steps, component_targets, n_components, run_local
+from .adaptation import AdaptationConfig, masked_rm_update, shrunk_variance
+from .mixture import (component_adapt, component_default_steps, component_targets, n_components, run_local,
+                      tuning_signature)
 from .paths import GeometricPath, ShapeError
 from .sampler import NonFiniteError, RNGStreams, SampleResult, check_ensemble_size
 from .state import accum_dtype
@@ -151,6 +152,7 @@ class Untempered:
         D = x.shape[1]
         if self.W is not None and self.W < 2 * D:
             raise ValueError(f"ensemble_size {self.W} < 2 * D = {2 * D}: each half must span the space")
+        self._check_span(x)
         lq, sc = self.path.components(x, grow)
         for attempt in range(max_retries + 1):
             bad = ~torch.isfinite(GeometricPath.tempered(lq, sc, torch.ones_like(lq)))
@@ -168,6 +170,21 @@ class Untempered:
         pre = torch.ones(G, D, device=self.device, dtype=self.dtype)
         return UntemperedState(x=x, log_q=lq, score=sc, step_size=step, precond_diag=pre, sweep_index=0,
                                diagnostics=UntemperedDiagnostics.zeros(G, self.M, self.device))
+
+    def _check_span(self, x: Tensor) -> None:
+        """Stretch and DE proposals stay in the affine span of an ensemble's walkers. When every
+        component is an ensemble move, an ensemble that starts in a lower-dimensional span can
+        never leave it (DE even reports acceptance 1): reject such starts."""
+        comps = getattr(self.explorer, "components", [self.explorer])
+        if self.W is None or not all(getattr(c, "ensemble", False) for c in comps):
+            return
+        D = x.shape[1]
+        xe = x.reshape(self.C // self.W, self.W, D).double()
+        rank = torch.linalg.matrix_rank(xe - xe.mean(1, keepdim=True))
+        if (rank < D).any():
+            raise ValueError(f"{int((rank < D).sum())} ensemble(s) start in an affine span of dimension < D; "
+                             "ensemble moves cannot leave it (start from reference draws or add a "
+                             "non-ensemble component)")
 
     # ----------------------------------------------------------------- sweeps
     def draw_randomness(self, state: UntemperedState) -> tuple:
@@ -241,17 +258,16 @@ class Untempered:
             x_sq = torch.zeros(G, D, dtype=fd, device=dev)
             n = 0
             round_start = state.diagnostics
-            log_step = state.step_size.log().view(G, M)
+            step = state.step_size.view(G, M)
+            log_step = step.log()
             for t in range(n_round):
                 b4 = state.diagnostics
                 state = self.sweep(state)
                 if cfg.adapt_step_size and any(adapt):
-                    att = state.diagnostics.local_attempts - b4.local_attempts  # (G,M)
-                    acc = (state.diagnostics.local_accepts - b4.local_accepts).to(dt) / att.clamp(min=1).to(dt)
                     gamma = cfg.rm_scale / (t + 1) ** cfg.rm_kappa
-                    upd = (log_step + gamma * (acc - target)).clamp(math.log(cfg.min_step), math.log(cfg.max_step))
-                    log_step = torch.where((att > 0) & adapt_m, upd, log_step)
-                    step = log_step.exp()
+                    step, log_step = masked_rm_update(
+                        step, log_step, state.diagnostics.local_attempts - b4.local_attempts,
+                        state.diagnostics.local_accepts - b4.local_accepts, target, gamma, cfg, adapt_m)
                     state = replace(state, step_size=step[:, 0] if squeeze else step)
                 if t >= n_discard:
                     xs = state.x.to(fd).view(G, Cg, D)
@@ -261,12 +277,12 @@ class Untempered:
             d = state.diagnostics.minus(round_start)
             history.append(dict(round=r, n_sweeps=n_round, step_size=state.step_size.double().cpu().clone(),
                                 local_accept_rate=d.summary()["local_accept_rate"],
-                                component_accept=(d.local_accepts.double() / d.local_attempts.clamp(min=1)).cpu()))
+                                component_accept=torch.where(  # NaN = never attempted this round
+                                    d.local_attempts > 0, d.local_accepts.double() / d.local_attempts.clamp(min=1),
+                                    torch.full(d.local_attempts.shape, float("nan"), dtype=torch.float64,
+                                               device=dev)).cpu()))
             if not last and cfg.adapt_precond and n > 1:
-                mean = x_sum / n
-                var = (x_sq / n - mean * mean).clamp(min=0) * n / (n - 1)
-                w = n / (n + cfg.precond_prior_n)
-                pre = (w * var + (1 - w) * cfg.precond_floor).clamp(min=cfg.precond_floor).to(dt)
+                pre = shrunk_variance(x_sum, x_sq, n, cfg).to(dt)
                 step = torch.where(adapt_m, reset.expand(G, M), state.step_size.view(G, M))
                 state = replace(state, precond_diag=pre, step_size=step[:, 0] if squeeze else step)
         self._check_nonfinite(state)
@@ -293,7 +309,7 @@ class Untempered:
                 s += 1
         self._check_nonfinite(state)
         return SampleResult(samples=out, state=state, diagnostics=state.diagnostics.minus(before).summary(),
-                            ensemble_size=self.W)
+                            ensemble_size=self.W, n_groups=self.G)
 
     def reset_diagnostics(self, state: UntemperedState) -> UntemperedState:
         return self._reset(state)
@@ -302,7 +318,8 @@ class Untempered:
     def config(self) -> dict:
         return dict(C=self.C, G=self.G, L=self.L, W=self.W, seed=self.seed, dtype=str(self.dtype),
                     explorer=getattr(self.explorer, "name", None),
-                    explorer_config=(self.explorer.config() if hasattr(self.explorer, "config") else None))
+                    explorer_config=(self.explorer.config() if hasattr(self.explorer, "config") else None),
+                    tuning=tuning_signature(self.explorer))
 
     def checkpoint(self, state: UntemperedState) -> dict:
         return dict(kind="untempered", version=1, config=self.config(), state=state.to_dict(),
@@ -312,7 +329,7 @@ class Untempered:
         if ckpt.get("kind") != "untempered" or ckpt.get("version") != 1:
             raise ValueError("not an Untempered version-1 checkpoint")
         cfg, mine = ckpt["config"], self.config()
-        for k in ("C", "G", "L", "W", "dtype", "explorer", "explorer_config"):
+        for k in ("C", "G", "L", "W", "dtype", "explorer", "explorer_config", "tuning"):
             if cfg[k] != mine[k]:
                 raise ValueError(f"checkpoint {k}={cfg[k]!r} incompatible with sampler {mine[k]!r}")
         self.rng.set_state(ckpt["rng"])

@@ -22,7 +22,7 @@ from torch import Tensor
 
 from .exchange import (deo_kernel, masked_exchange_kernel, pair_lower_indices, permute_slots,
                        update_round_trips)
-from .mixture import n_components, run_local
+from .mixture import historical_tuning, n_components, run_local, tuning_signature
 from .paths import GeometricPath, ShapeError
 from .state import Diagnostics, NRPTState, group_index, ladder_params
 
@@ -78,17 +78,20 @@ class SampleResult:
     state: Any  # resumable final state
     diagnostics: dict  # host summary for this call's sweeps
     ensemble_size: Optional[int] = None  # W when an ensemble explorer couples blocks of W ladders
+    n_groups: int = 1  # G targets; units of different groups sample different targets
 
     def independent_units(self) -> Tensor:
         """Draws of mutually independent units for R-hat/ESS: the samples themselves, or with an
         ensemble explorer the (S, B/W, D) ensemble-mean traces (walkers of one ensemble are not
-        independent chains). Warns when fewer than 4 units exist."""
+        independent chains). Units are ordered group by group (contiguous blocks of n/G); with
+        G > 1 compute R-hat/ESS per group. Warns when a group has fewer than 4 units."""
         W = self.ensemble_size
         S, B, D = self.samples.shape
         n = B if W is None else B // W
-        if n < 4:
+        if n // self.n_groups < 4:
             import warnings
-            warnings.warn(f"only {n} independent unit(s): R-hat across units is unreliable")
+            warnings.warn(f"only {n // self.n_groups} independent unit(s) per target: "
+                          "R-hat across units is unreliable")
         if W is None:
             return self.samples
         return self.samples.reshape(S, n, W, D).mean(2)
@@ -410,7 +413,7 @@ class NRPT:
         return SampleResult(
             samples=out, state=state,
             diagnostics=_diff_diagnostics(state.diagnostics, before).summary(self.exchange),
-            ensemble_size=self.W)
+            ensemble_size=self.W, n_groups=self.G)
 
     def reset_diagnostics(self, state: NRPTState) -> NRPTState:
         B, K, _ = state.shape
@@ -421,7 +424,7 @@ class NRPT:
         return dict(K=self.K, B=self.B, G=self.G, L=self.L, W=self.W, exchange=self.exchange, seed=self.seed,
                     dtype=str(self.dtype), explorer=getattr(self.explorer, "name", None),
                     explorer_config=(self.explorer.config() if hasattr(self.explorer, "config") else None),
-                    betas=self.betas.cpu())
+                    tuning=tuning_signature(self.explorer), betas=self.betas.cpu())
 
     def checkpoint(self, state: NRPTState) -> dict:
         return dict(version=6, config=self.config(), state=state.to_dict(),
@@ -437,11 +440,12 @@ class NRPT:
         sd = ckpt["state"]
         if version == 5:
             cfg["W"] = None
+            cfg["tuning"] = historical_tuning(self.explorer)
             dg = dict(sd["diagnostics"])
             dg["component_local_attempts"] = dg["group_local_attempts"][..., None].clone()
             dg["component_local_accepts"] = dg["group_local_accepts"][..., None].clone()
             sd = dict(sd, diagnostics=dg)
-        for k in ("K", "B", "G", "L", "W", "exchange", "dtype", "explorer", "explorer_config"):
+        for k in ("K", "B", "G", "L", "W", "exchange", "dtype", "explorer", "explorer_config", "tuning"):
             if cfg[k] != mine[k]:
                 raise ValueError(f"checkpoint {k}={cfg[k]!r} incompatible with sampler {mine[k]!r}")
         self.rng.set_state(ckpt["rng"])
