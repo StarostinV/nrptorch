@@ -52,6 +52,7 @@ nav:
   - Concepts:
       - How NRPT works: concepts.md
       - Writing densities: densities.md
+  - Benchmarks: benchmarks.md
   - User guide:
       - Adaptation: guide/adaptation.md
       - Local explorers: guide/explorers.md
