@@ -26,6 +26,7 @@ Issues = "https://github.com/StarostinV/nrptorch/issues"
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-timeout", "scipy", "arviz"]
+docs = ["mkdocs-material", "mkdocstrings[python]"]
 
 [build-system]
 requires = ["setuptools>=77"]

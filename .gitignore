@@ -8,3 +8,4 @@ dist/
 benchmarks/results/*.tmp
 .venv
 STATE.md
+site/

@@ -18,33 +18,8 @@ seeds the error after 1,200 sweeps is 0.09 [0.057, 0.108] for NRPT and 0.34
 [0.31, 0.38] for reversible PT (script:
 [`docs/figures/make_animation.py`](https://github.com/StarostinV/nrptorch/blob/main/docs/figures/make_animation.py)).*
 
-Design: [`docs/SPEC.md`](https://github.com/StarostinV/nrptorch/blob/main/docs/SPEC.md), [`docs/EXPLORERS_DESIGN.md`](https://github.com/StarostinV/nrptorch/blob/main/docs/EXPLORERS_DESIGN.md).
-License: MIT.
-
-## How it works
-
-A ladder holds K replicas at inverse temperatures `0 = beta_0 < ... < beta_{K-1} = 1`
-of the geometric path
-
-    log pi_beta(x) = log q(x) + beta * s(x),     s = log p - log q
-
-between a normalized, exactly sampleable reference `q` (for Bayesian problems, the
-prior; then `s` is the log-likelihood) and the target `p`. One **sweep** is
-
-1. an exact fresh draw from `q` at `beta = 0`,
-2. local moves (random-walk Metropolis, any `pi_beta`-invariant kernel) at every
-   other temperature,
-3. one round of swaps between neighbouring temperatures: pairs (0,1),(2,3),...
-   on even sweeps and (1,2),(3,4),... on odd sweeps. A swap of `i` and `i+1` is
-   accepted with probability `min(1, exp((beta_{i+1} - beta_i)(s(x_i) - s(x_{i+1}))))`,
-   computed from cached values: no extra density evaluations.
-
-Every kernel leaves the product of the tempered distributions invariant; the
-alternating (deterministic) swap parity makes replicas travel between reference and
-target in persistent sweeps, so a round trip takes O(K) sweeps instead of the O(K^2)
-of randomly chosen swap pairs (Syed et al., 2019). The local kernel is pluggable:
-NRPT decides how states move between temperatures; the explorer decides how they
-move at one temperature.
+Documentation: [`docs/`](https://github.com/StarostinV/nrptorch/tree/main/docs)
+(build with `pip install -e ".[docs]" && mkdocs build --strict`). License: MIT.
 
 ## Installation
 
@@ -55,41 +30,43 @@ pip install nrptorch
 Requires Python >= 3.10 and PyTorch >= 2.1 (install the CUDA build of PyTorch first
 for GPU runs). From source: `pip install -e ".[dev]"`.
 
-## Usage
+## Example
 
 ```python
 import torch
 from nrptorch import NRPT, GeometricPath, RandomWalkMH, DiagNormalReference
+from nrptorch import diagnostics as dg
 
-prior = DiagNormalReference(torch.zeros(D), torch.ones(D))       # exact, generator-aware sampling
+D = 2
+prior = DiagNormalReference(torch.zeros(D), 3.0 * torch.ones(D))   # N(0, 3^2 I)
+centers = torch.tensor([[-2.0, 0.0], [2.0, 0.0]])
+
+
+def log_likelihood(x):                      # (N, D) -> (N,)
+    d2 = ((x[:, None, :] - centers.to(x)) ** 2).sum(-1)
+    return torch.logsumexp(-0.5 * d2 / 0.3**2, dim=1)
+
+
 path = GeometricPath(prior.log_prob, prior.sample, log_likelihood=log_likelihood)
-sampler = NRPT(path, RandomWalkMH(step_size=0.3), n_temperatures=32, n_ladders=16,
-               device="cuda", dtype=torch.float32, seed=0)
+sampler = NRPT(path, RandomWalkMH(step_size=0.3), n_temperatures=16, n_ladders=8,
+               device="cpu", dtype=torch.float32, seed=0)      # device="cuda" for the GPU
 state = sampler.initialize()
-state, info = sampler.warmup(state, n_sweeps=4096, adapt_schedule=True, adapt_local=True)
-result = sampler.sample(state, n_sweeps=8192, thin=4)
+state, info = sampler.warmup(state, n_sweeps=1024, adapt_schedule=True, adapt_local=True)
+result = sampler.sample(state, n_sweeps=2048, thin=2)
+
 result.samples        # (S, B, D): cold-temperature draws of B independent ladders
 result.diagnostics    # swap rejection per edge, barrier estimate, round-trip rate, ...
-
-from nrptorch import diagnostics as dg
-dg.rhat(result.samples[..., 0].cpu())      # rank-normalized split R-hat across ladders
-dg.ess_bulk(result.samples[..., 0].cpu())  # bulk ESS (matches arviz-stats)
+dg.rhat(result.samples[..., 0])      # rank-normalized split R-hat across ladders
+dg.ess_bulk(result.samples[..., 0])  # bulk ESS
 torch.save(sampler.checkpoint(result.state), "ckpt.pt")   # exact resume, incl. RNG state
 ```
 
-**Warmup adaptation** (frozen afterwards): rounds of doubling length; after each
-round the ladder is re-placed so that every neighbouring pair has the same
-estimated swap rejection (equal "barrier"), and per-temperature step sizes
-(Robbins–Monro to 0.234 acceptance) and a diagonal preconditioner are tuned.
-
-**Many problems in one run.** `NRPT(..., n_ladders=B, n_groups=G)` with
-`GeometricPath(..., grouped=True)` samples G independent posteriors at once (for
-example one per dataset): the density is called as `f(x, group)`, and each group
-keeps and adapts its own ladder, step sizes and preconditioner. `G = 1` is
-bit-identical to the ungrouped sampler.
-
-**Baseline.** `exchange="reversible"` gives the classical randomized-parity scheme
-with the identical local kernel (an independent coin per ladder and sweep).
+Warmup adapts the temperature ladder (equal estimated swap rejection per
+neighbouring pair), per-temperature step sizes and a diagonal preconditioner,
+then freezes them. `n_groups` samples many independent posteriors in one run,
+and `exchange="reversible"` gives the classical randomized-parity baseline. The
+documentation covers these, the gradient-based explorers (MALA, HMC) and the
+diagnostics.
 
 ## Benchmarks
 
@@ -151,35 +128,3 @@ K ≈ 2Λ. Current overhead: eager PyTorch kernel launches (NRPT sweep 2.0 ms vs
 Neal's funnel and the Gaussian mixtures at D ≥ 16 defeat every method here (weight
 error 0.2–0.8; funnel mean error ≈ 0.7). Random-walk local moves cannot explore these
 geometries at the intermediate temperatures, and the swap scheme cannot compensate.
-The local kernel is pluggable, so the next step is NRPT with gradient-based (MALA,
-HMC) and differential-evolution explorers, each compared against the same kernel
-without tempering.
-
-## Contracts
-
-* Densities map `(N, D) -> (N,)`; other shapes raise `ShapeError`. Targets must be
-  batch-separable and deterministic.
-* `sample_reference(n, *, generator, device, dtype)` returns exact independent draws
-  `(n, D)` from the normalized reference using the given generator.
-* Pass `log_likelihood` (prior as reference) or `log_target`, not both.
-* `beta = 0` evaluates `log q` exactly; a state with `log q = -inf` has density 0 at
-  every temperature; NaN/+inf proposals and swap ratios are rejected and counted
-  (`nonfinite="raise"` fails at the end of a call).
-* Parity alternates across `warmup`/`sample` calls and checkpoint resume; thinning is
-  keyed on the global sweep index, so split or resumed runs retain the same draws.
-* Round trips are counted per replica label (reference → target → reference),
-  completed trips only.
-
-## Tests
-
-```
-pip install -e ".[dev]" && pytest -q
-```
-
-116 library tests. Highlights: an independent scalar (loop) implementation that the
-vectorized sweep must reproduce exactly from the same random numbers; product-law
-invariance from exact tempered draws (means, full cross-covariance, mixed fourth
-moments); the adapted barrier against an analytic value (1.866 vs 1.872);
-ESS/R-hat against arviz-stats; every fix carries a test that fails when the fix is
-reverted. All code was reviewed independently before any
-benchmark run.
