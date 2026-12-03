@@ -99,9 +99,38 @@ def missed_mode_init(t, n, seed, device, dtype):
     return torch.cat(out)[:n].to(device=device, dtype=dtype)
 
 
-def run_pt(t, K, B, exchange, warmup, n, seed, device, dtype, L=1, init="reference", thin=1):
+def make_explorer(name: str, D: int, n_leapfrog: int = 8):
+    """Local kernel by name, with its default initial step (adaptation tunes it)."""
+    from nrptorch import HMC, MALA
+    if name == "rwm":
+        return RandomWalkMH(2.38 / math.sqrt(D))
+    if name == "mala":
+        return MALA(MALA.default_step(D))
+    if name == "hmc":
+        h = HMC(1.0, n_leapfrog=n_leapfrog)
+        h.step_size = h.default_step(D)
+        return h
+    raise ValueError(name)
+
+
+def grad_cost(explorer) -> tuple[float, float]:
+    """(density evaluations, gradient evaluations) per explored row and local step.
+    RWM: 1 density; MALA: 2 densities with gradients (current state, proposal);
+    HMC with jitter: on average (L + ceil(L/2))/2 + 1 densities with gradients."""
+    if explorer.name == "rwm":
+        return 1.0, 0.0
+    if explorer.name == "mala":
+        return 2.0, 2.0
+    lo = (explorer.n_leapfrog + 1) // 2 if explorer.jitter else explorer.n_leapfrog
+    m = (lo + explorer.n_leapfrog) / 2 + 1
+    return m, m
+
+
+def run_pt(t, K, B, exchange, warmup, n, seed, device, dtype, L=1, init="reference", thin=1,
+           explorer="rwm"):
     path = make_path(t)
-    s = NRPT(path, RandomWalkMH(2.38 / math.sqrt(t.D)), n_temperatures=K, n_ladders=B,
+    ex = make_explorer(explorer, t.D)
+    s = NRPT(path, ex, n_temperatures=K, n_ladders=B,
              n_local_steps=L, exchange=exchange, device=device, dtype=dtype, seed=seed)
     x0 = missed_mode_init(t, B * K, seed, device, dtype).view(B, K, t.D) if init == "missed" else None
     sync(device)
@@ -131,10 +160,15 @@ def run_pt(t, K, B, exchange, warmup, n, seed, device, dtype, L=1, init="referen
     return res.samples, t1 - t0, t2 - t1, evals_per_sweep, extra
 
 
-def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig(), init="reference", thin=1):
-    """Untempered batched RWM with the same round-based adaptation (no schedule)."""
+def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig(), init="reference", thin=1,
+            explorer="rwm"):
+    """Untempered batched chains of one local kernel (RWM, MALA or HMC) with the same
+    round-based adaptation as NRPT (step size towards the kernel's target acceptance,
+    diagonal preconditioner; no schedule). RWM draws and numerics are unchanged."""
     path = make_path(t)
     D = t.D
+    ex = make_explorer(explorer, D)
+    target = cfg.target_accept if cfg.target_accept is not None else ex.target_accept
     gen = torch.Generator(device=device).manual_seed(seed)
     x0 = missed_mode_init(t, C, seed, device, dtype) if init == "missed" else None
     sync(device)
@@ -145,13 +179,12 @@ def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig(), init="
         x = x0 if x0 is not None else path.sample_reference(C, generator=gen, device=device, dtype=dtype)
         lq, sc = path.components(x)
         beta = torch.ones(C, device=device, dtype=dtype)
-        log_step = torch.tensor(math.log(2.38 / math.sqrt(D)), device=device, dtype=dtype)
+        log_step = torch.tensor(math.log(ex.default_step(D)), device=device, dtype=dtype)
         pre = torch.ones(C, D, device=device, dtype=dtype)
 
         def step(x, lq, sc, log_step):
-            z = torch.randn(C, D, generator=gen, device=device, dtype=dtype)
-            lu = torch.log(torch.rand(C, generator=gen, device=device, dtype=dtype))
-            return rwm_kernel(path, x, lq, sc, beta, log_step.exp().expand(C), pre, z, lu)
+            return ex.kernel(path, x, lq, sc, beta, log_step.exp().expand(C), pre,
+                             ex.draw(C, D, gen, device, dtype))
 
         lens = cfg.round_lengths(warmup)
         for r, nr in enumerate(lens):
@@ -165,7 +198,7 @@ def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig(), init="
                 bad_w += bad.sum()
                 if cfg.adapt_step_size:
                     gamma = cfg.rm_scale / (i + 1) ** cfg.rm_kappa
-                    log_step = (log_step + gamma * (acc.to(dtype).mean() - cfg.target_accept)).clamp(
+                    log_step = (log_step + gamma * (acc.to(dtype).mean() - target)).clamp(
                         math.log(cfg.min_step), math.log(cfg.max_step))
                 if i >= nd:
                     xd = x.double()
@@ -178,7 +211,7 @@ def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig(), init="
                 w = cnt / (cnt + cfg.precond_prior_n)
                 v = (w * var + (1 - w) * cfg.precond_floor).clamp(min=cfg.precond_floor)
                 pre = v.to(dtype).expand(C, D).clone()
-                log_step = torch.tensor(math.log(2.38 / math.sqrt(D)), device=device, dtype=dtype)
+                log_step = torch.tensor(math.log(ex.default_step(D)), device=device, dtype=dtype)
         sync(device)
         t1 = time.perf_counter()
         out = torch.empty(n // thin, C, D, dtype=dtype, device=device)
@@ -319,10 +352,12 @@ def run_one(cfg: dict, device, dtype) -> dict:
         raise ValueError(f"unknown init {init!r}")
     if init == "missed" and t.indicator is None and t.start_sample is None:
         raise ValueError("missed-mode init needs a multimodal target")
+    explorer = cfg.get("explorer", "rwm")
     if cfg["method"] in ("nrpt", "rpt"):
         samples, tw, ts, eps, extra = run_pt(
             t, cfg["K"], cfg["B"], "deo" if cfg["method"] == "nrpt" else "reversible",
-            cfg["warmup"], cfg["n"], cfg["seed"], device, dtype, init=init, thin=cfg.get("thin", 1))
+            cfg["warmup"], cfg["n"], cfg["seed"], device, dtype, init=init, thin=cfg.get("thin", 1),
+            explorer=explorer)
     elif cfg["method"] in ("ens", "de"):
         samples, tw, ts, eps, extra = run_ensemble_gmm(
             t, cfg["K"] * cfg["B"], cfg["warmup"], cfg["n"], cfg["seed"], device, dtype,
@@ -330,7 +365,7 @@ def run_one(cfg: dict, device, dtype) -> dict:
     else:
         samples, tw, ts, eps, extra = run_rwm(t, cfg["K"] * cfg["B"], cfg["warmup"], cfg["n"],
                                               cfg["seed"], device, dtype, init=init,
-                                              thin=cfg.get("thin", 1))
+                                              thin=cfg.get("thin", 1), explorer=explorer)
     m = metrics(samples, t)
     rec = dict(cfg, D=t.D, family=t.family, device=str(device), dtype=str(dtype),
                t_warmup=tw, t_sample=ts, evals_per_sweep=eps,
@@ -343,6 +378,12 @@ def run_one(cfg: dict, device, dtype) -> dict:
     rec["ess_bulk_per_s_total"] = m["ess_bulk_min"] / (tw + ts)
     rec["ess_bulk_per_Meval"] = m["ess_bulk_min"] / (eps * cfg["n"] / 1e6)
     rec["thin"] = cfg.get("thin", 1)
+    rec["explorer"] = explorer
+    if cfg["method"] in ("nrpt", "rpt", "rwm"):
+        dens, grads = grad_cost(make_explorer(explorer, t.D))
+        rows = cfg["B"] * (cfg["K"] - 1) if cfg["method"] != "rwm" else cfg["K"] * cfg["B"]
+        rec["density_evals_per_sweep"] = (cfg["B"] if cfg["method"] != "rwm" else 0) + rows * dens
+        rec["grad_evals_per_sweep"] = rows * grads
     if "ind_ess" in m:
         rec["ind_ess_per_s"] = m["ind_ess"] / ts if m["ind_ess"] == m["ind_ess"] else 0.0
     return rec
@@ -401,7 +442,8 @@ SUITES = {"main": main_suite, "allocation": allocation_suite, "gmm": gmm_suite,
 
 def key(c, device, dtype, commit, hardware):
     return (c["suite"], c["target"], c["method"], c["K"], c["B"], c["warmup"], c["n"], c["seed"],
-            c.get("init", "reference"), c.get("thin", 1), str(device), str(dtype), commit, hardware)
+            c.get("init", "reference"), c.get("thin", 1), c.get("explorer", "rwm"), str(device),
+            str(dtype), commit, hardware)
 
 
 def main():
