@@ -256,6 +256,8 @@ def test_product_law_with_unequal_preconditioner_and_mixed_moments(make):
     z22 = (m22[off] - 1) / math.sqrt(8 / B)
     zmax = max(float(zm.abs().max()), float(zv.abs().max()), float(z22.abs().max()))
     assert zmax < 5.0, zmax
+    acc = st.diagnostics.local_accepts[1:].double() / st.diagnostics.local_attempts[1:]
+    assert (acc > 0.2).all() and (acc < 1.0).all(), acc  # the kernel actually moves
 
 
 def test_hmc_checkpoint_validates_trajectory_settings():
@@ -276,6 +278,7 @@ def test_mala_reports_invalid_current_gradient():
     x = torch.zeros(4, 1, dtype=F64)  # finite density, NaN gradient
     lq, sc = path.components(x)
     one = torch.ones(4, dtype=F64)
+    # log u = -inf would accept any finite ratio: the invalid gradient must still block it
     out = mala_kernel(path, x, lq, sc, one, one * 0.5, torch.ones(4, 1, dtype=F64),
-                      torch.randn(4, 1, dtype=F64), torch.zeros(4, dtype=F64))
+                      torch.randn(4, 1, dtype=F64), torch.full((4,), float("-inf"), dtype=F64))
     assert out[4].all() and not out[3].any()
