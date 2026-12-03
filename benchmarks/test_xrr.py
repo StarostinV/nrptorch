@@ -231,3 +231,17 @@ def test_calibration_all_constant_indicator_does_not_crash():
     x = np.ones((50, 4, 64, 1))  # every draw above every truth: indicator constant everywhere
     r = XA.calibration(x, z_true, K=1, n_null=200)
     assert r["n_coords_all_constant"] == 1 and r["ks_p_min"] < 0.01
+
+
+@pytest.mark.parametrize("K", [1, 2, 4])
+def test_parratt_kernel_matches_panpe_abeles(K):
+    """The default Parratt kernel equals panpe's abeles (via layercount's model_t) in float64,
+    and stays within the float32 tolerance of it in float32."""
+    d = X.simulate_curves(K, 3, seed=90 + K) if K != 4 else X.load_npe_testset(3)
+    g = torch.Generator().manual_seed(K)
+    for dt, rtol in ((F64, 1e-9), (torch.float32, 2e-3)):
+        par = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=dt, kernel="parratt")
+        abl = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=dt, kernel="abeles")
+        z = par.sample_reference(500, generator=g, device="cpu", dtype=F64)
+        Rp, Ra = par.curves(z).double(), abl.curves(z).double()
+        torch.testing.assert_close(Rp, Ra, rtol=rtol, atol=1e-12)

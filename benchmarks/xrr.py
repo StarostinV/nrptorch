@@ -52,10 +52,49 @@ def n_struct(K: int) -> int:
     return 3 * K + 1
 
 
+def parratt_t(q: torch.Tensor, d: torch.Tensor, sigma: torch.Tensor, rho: torch.Tensor) -> torch.Tensor:
+    """Batched Parratt recursion with Nevot-Croce factors (torch port of layercount
+    ns_ref.parratt_f64, which is pinned to panpe's abeles in float64).
+
+    q (B,N) momentum transfer; d (B,L) layer thicknesses (top layer first, substrate
+    excluded); sigma (B,L+1) interface roughnesses; rho (B,L+1) SLDs (1e-6 A^-2) of the
+    layers and the substrate; ambient SLD 0. Elementwise complex arithmetic only, no
+    2x2 matrix products. Returns |r|^2 clamped to 1, (B,N), in q's real dtype.
+    """
+    cdt = torch.complex128 if q.dtype == torch.float64 else torch.complex64
+    B, L = d.shape
+    rho_all = torch.cat([torch.zeros(B, 1, dtype=rho.dtype, device=rho.device), rho], 1) * 1e-6
+    kz = torch.sqrt(((q / 2) ** 2)[:, :, None].to(cdt) - (4 * math.pi * rho_all)[:, None, :].to(cdt))
+    k1, k2 = kz[..., :-1], kz[..., 1:]  # (B,N,L+1)
+    r = (k1 - k2) / (k1 + k2) * torch.exp(-2 * k1 * k2 * (sigma ** 2)[:, None, :].to(cdt))
+    ph = torch.exp(2j * kz[..., 1:-1] * d[:, None, :].to(cdt))  # (B,N,L)
+    X = r[..., -1]
+    for j in range(L - 1, -1, -1):
+        Xp = X * ph[..., j]
+        X = (r[..., j] + Xp) / (1 + r[..., j] * Xp)
+    return torch.clamp(X.abs() ** 2, max=1.0).to(q.dtype)
+
+
+def model_curve(q: torch.Tensor, p: dict) -> torch.Tensor:
+    """R~ = r_s * R(q + q_off) + 10^logb on per-row q (B,N): layercount fit_gpu.model_t with
+    the Parratt kernel instead of panpe's 2x2-matrix Abeles."""
+    B = q.shape[0]
+    dt, dev = q.dtype, q.device
+    th = torch.cat([p["d"], torch.full((B, 1), P.D_OX, dtype=dt, device=dev)], 1)
+    ro = torch.cat([p["sigma"], torch.full((B, 1), P.SIGMA_SI, dtype=dt, device=dev)], 1)
+    sl = torch.cat([p["rho"], torch.full((B, 1), P.RHO_OX, dtype=dt, device=dev),
+                    torch.full((B, 1), P.RHO_SI, dtype=dt, device=dev)], 1)
+    qq = torch.clamp(q + p["qoff"][:, None], min=0.0)
+    return p["rs"][:, None] * parratt_t(qq, th, ro, sl) + 10.0 ** p["logb"][:, None]
+
+
 class XRRProblem:
     """G curves sharing one grid q (N,), each with its own y (N,) and noise s."""
 
-    def __init__(self, K: int, q, y, s, device="cuda", dtype=torch.float32):
+    def __init__(self, K: int, q, y, s, device="cuda", dtype=torch.float32, kernel="parratt"):
+        if kernel not in ("parratt", "abeles"):
+            raise ValueError("kernel must be 'parratt' or 'abeles' (panpe)")
+        self.kernel = kernel
         self.K = K
         self.NS = n_struct(K)
         self.DIM = P.dim(K)
@@ -120,7 +159,8 @@ class XRRProblem:
         full = torch.cat([u, torch.full((u.shape[0], self.DIM - self.NS), 0.5,
                                         dtype=u.dtype, device=u.device)], 1)
         p = {k: v.to(kd) for k, v in FG.transform_t(full, self.K).items()}
-        return FG.model_t(self.q.to(kd).expand(u.shape[0], -1), p)
+        model = model_curve if self.kernel == "parratt" else FG.model_t
+        return model(self.q.to(kd).expand(u.shape[0], -1), p)
 
     def chi2(self, z: torch.Tensor, group: torch.Tensor, kernel_dtype=None) -> torch.Tensor:
         """sum_i ((ln y_i - ln R_i) / s)^2 in float64 (layercount's chi2 convention)."""
