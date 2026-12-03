@@ -34,3 +34,13 @@ def test_unrepresentable_factor_is_refused_on_use():
     q.log_prob(torch.zeros(1, 1, dtype=F64))  # fine in float64
     with pytest.raises(ValueError, match="not representable"):
         q.log_prob(torch.zeros(1, 1, dtype=torch.float32))
+
+
+def test_large_valid_covariance_and_unrepresentable_mean():
+    q = MultivariateNormalReference(torch.zeros(1, dtype=F64), torch.tensor([[1e308]], dtype=F64))
+    assert torch.isfinite(q.chol).all() and float(q.chol[0, 0]) == pytest.approx(1e154)
+    q.log_prob(torch.zeros(1, 1, dtype=F64))
+    far = MultivariateNormalReference(torch.tensor([1e100], dtype=F64), torch.eye(1, dtype=F64))
+    far.log_prob(torch.zeros(1, 1, dtype=F64))
+    with pytest.raises(ValueError, match="mean is not representable"):
+        far.sample(2, generator=torch.Generator(), device="cpu", dtype=torch.float32)

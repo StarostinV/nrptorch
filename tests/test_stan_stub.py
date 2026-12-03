@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from nrptorch import MALA, MultivariateNormalReference, Untempered
+from nrptorch import HMC, MALA, MultivariateNormalReference, Untempered
 from nrptorch.stan import StanDensity, stan_path
 
 F64 = torch.float64
@@ -49,28 +49,59 @@ class StubModel:
         self._enter()
         return self.value_fn(x), np.asarray(self.grad_fn(x), dtype=np.float64)
 
+    def param_names(self, include_tp=False, include_gq=False):
+        return [f"x.{i + 1}" for i in range(self.dim)]
 
-def _hammer(dens, need_grad, n_callers=3):
+    def param_constrain(self, u, include_tp=False, include_gq=False):
+        self._enter()
+        return np.asarray(u, dtype=np.float64).copy()
+
+    def param_unconstrain(self, theta):
+        self._enter()
+        return np.asarray(theta, dtype=np.float64).copy()
+
+
+def _hammer(dens, what, n_callers=3):
+    errors = []
+
     def call():
-        x = torch.randn(16, dens.dim, dtype=F64, requires_grad=need_grad)
-        out = dens(x)
-        if need_grad:
-            torch.autograd.grad(out.sum(), x)
+        try:
+            x = torch.randn(16, dens.dim, dtype=F64, requires_grad=(what == "grad"))
+            if what in ("value", "grad"):
+                out = dens(x)
+                if what == "grad":
+                    torch.autograd.grad(out.sum(), x)
+            elif what == "constrain":
+                dens.constrain(x)
+            elif what == "unconstrain":
+                dens.unconstrain(x.detach().numpy())
+            elif what == "to_names":
+                dens.to_names(x, ["x[1]"])
+        except Exception as e:  # surfaced in the calling thread below
+            errors.append(e)
     ts = [threading.Thread(target=call) for _ in range(n_callers)]
     [t.start() for t in ts]
     [t.join() for t in ts]
+    if errors:
+        raise errors[0]
 
 
-@pytest.mark.parametrize("need_grad", [False, True])
-def test_default_build_serializes_every_call_across_callers(need_grad):
-    m = StubModel(threads=False)
-    a, b = StanDensity(m, n_threads=4), StanDensity(m, n_threads=4)
+@pytest.mark.parametrize("what", ["value", "grad", "constrain", "unconstrain", "to_names"])
+def test_default_build_serializes_every_call_across_callers(what):
+    """Two default-build models (separate stubs sharing one overlap counter), two densities,
+    several caller threads each: no two native calls may overlap, whatever the call."""
+    shared = StubModel(threads=False)
+    m2 = StubModel(threads=False)
+    m2.lock, m2._enter = shared.lock, shared._enter  # count overlaps across both models
+    a, b = StanDensity(shared, n_threads=4), StanDensity(m2, n_threads=4)
     assert a.n_threads == 1 and not a.threaded
-    t = threading.Thread(target=_hammer, args=(b, need_grad))
+    errs = []
+    t = threading.Thread(target=lambda: errs.append(None) if _hammer(b, what) is None else None)
     t.start()
-    _hammer(a, need_grad)
+    _hammer(a, what)
     t.join()
-    assert m.max_active == 1
+    assert errs == [None]  # the other caller thread finished without an exception
+    assert shared.max_active == 1
 
 
 def test_threaded_build_runs_rows_in_parallel():
@@ -96,6 +127,28 @@ def test_finite_value_with_bad_gradient_is_kept_and_flagged():
     u = Untempered(stan_path(d, q), MALA(0.5), n_chains=4, dtype=F64)
     st = u.sweep(u.initialize())
     assert int(st.diagnostics.nonfinite_local) > 0
+
+
+@pytest.mark.parametrize("kind", ["mala", "hmc"])
+def test_gradient_exception_with_finite_value_is_flagged(kind):
+    """Stan can raise in the gradient while the value is defined (e.g. integrate_1d): the value
+    is kept, the gradient is NaN, and the explorer rejects and counts the step."""
+    class Raising(StubModel):
+        def log_density_gradient(self, x, propto=False, jacobian=True):
+            raise RuntimeError("gradient failed")
+    d = StanDensity(Raising(delay=0), n_threads=1)
+    x = torch.randn(4, 2, dtype=F64)
+    xg = x.clone().requires_grad_(True)
+    v = d(xg)
+    g, = torch.autograd.grad(v.sum(), xg)
+    assert torch.equal(v.detach(), d(x)) and torch.isfinite(v).all() and torch.isnan(g).all()
+    q = MultivariateNormalReference(torch.zeros(2, dtype=F64), torch.eye(2, dtype=F64))
+    ex = MALA(0.5) if kind == "mala" else HMC(0.2, n_leapfrog=3)
+    u = Untempered(stan_path(d, q), ex, n_chains=4, dtype=F64)
+    st0 = u.initialize()
+    st = u.sweep(st0)
+    assert int(st.diagnostics.nonfinite_local) > 0 and int(st.diagnostics.local_accepts.sum()) == 0
+    assert torch.equal(st.x, st0.x)
 
 
 def test_minus_inf_rows_have_zero_gradient_and_float32_overflow():
@@ -127,15 +180,29 @@ def test_minus_inf_rows_have_zero_gradient_and_float32_overflow():
 def test_second_derivatives_are_refused():
     d = StanDensity(StubModel(delay=0), n_threads=1)
     x = torch.zeros(1, 2, dtype=F64, requires_grad=True)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="first derivatives only"):
         torch.autograd.functional.hessian(lambda y: d(y).sum(), x)
+    g, = torch.autograd.grad(d(x).sum(), x)  # ordinary first derivatives still work
+    with torch.enable_grad():
+        g2, = torch.autograd.grad(d(x).sum(), x)
+    assert torch.equal(g, g2)
 
 
-def test_cache_key_identifies_source_and_toolchain(monkeypatch):
+def test_cache_key_identifies_source_and_toolchain(monkeypatch, tmp_path):
     bs = pytest.importorskip("bridgestan")
-    from nrptorch.stan import cache_key
+    from nrptorch.stan import cache_key, compile_lock_path, toolchain_identity
     a = cache_key("model { }", "m")
     assert cache_key("model { }", "m") == a
     assert cache_key("model { target += 0; }", "m") != a  # same file name, different model
+    tc = toolchain_identity()
     monkeypatch.setattr(bs, "__version__", "0.0-other")
-    assert cache_key("model { }", "m") != a  # different BridgeStan
+    assert toolchain_identity() != tc and cache_key("model { }", "m") != a  # different BridgeStan
+    monkeypatch.undo()
+    monkeypatch.setenv("CXXFLAGS", "-O0 -DSOMETHING")
+    assert toolchain_identity() != tc  # build flags
+    monkeypatch.undo()
+    import bridgestan.compile as bc
+    other = tmp_path / "bs"
+    monkeypatch.setattr(bc, "get_bridgestan_path", lambda: str(other))
+    assert toolchain_identity() != tc  # another native installation
+    assert compile_lock_path() == other / ".nrptorch_compile.lock"  # one lock per installation

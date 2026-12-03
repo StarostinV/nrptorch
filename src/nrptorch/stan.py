@@ -15,16 +15,18 @@ BridgeStan, spread over a thread pool (the ctypes calls release the GIL). Stan's
 thread-safe only in models compiled with STAN_THREADS=true: concurrent gradient calls on a
 default build abort the process as soon as Stan throws an error (verified 3 Dec 2026).
 ``from_posteriordb`` always compiles with STAN_THREADS. ``StanDensity`` on a default build
-serializes every evaluation, values included, across all callers and all default-build
-densities in the process (one global lock). Do not load threaded and default builds of the same
-model in one process (BridgeStan's own warning).
+serializes every native call (values, gradients and constrain/unconstrain transforms, since
+transformed parameters may call solvers that use autodiff) across all callers and all
+default-build densities in the process (one global lock). Do not mix threaded and default builds
+of any models in one process (BridgeStan's own warning).
 
 Value / gradient contract (the same point gives the same value with or without a gradient):
 - the value is -inf where Stan returns a nonfinite value or raises (outside the support,
   numerical failure), and its gradient is zero there;
 - a finite value whose gradient is nonfinite (in float64, or after casting to the input
-  dtype) is kept; the gradient is returned as NaN so gradient explorers reject and count it
-  (``nonfinite_local``) instead of the failure being disguised as zero density;
+  dtype), or whose gradient evaluation raises while the value evaluation succeeds, is kept; the
+  gradient is returned as NaN so gradient explorers reject and count it (``nonfinite_local``)
+  instead of the failure being disguised as zero density;
 - values that overflow the input dtype become -inf.
 Only first derivatives are provided: second differentiation (e.g. Hessians for a Laplace
 reference) raises; use ``model.log_density_hessian`` directly. Inputs on another
@@ -35,6 +37,7 @@ by samplers running on the GPU, at the cost of the transfers.
 from __future__ import annotations
 
 import json
+import contextlib
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -90,6 +93,10 @@ class StanDensity:
     def threaded_gradients(self) -> bool:  # kept for callers of the first version
         return self.threaded
 
+    def _native(self):
+        """Context for any call into the model: the global lock on default builds."""
+        return contextlib.nullcontext() if self.threaded else _DEFAULT_BUILD_LOCK
+
     def close(self):
         if self._pool is not None:
             self._pool.shutdown(wait=True)
@@ -103,18 +110,23 @@ class StanDensity:
 
         def work(lo, hi):
             for i in range(lo, hi):
-                try:
-                    if need_grad:
+                if need_grad:
+                    try:
                         v, g = m.log_density_gradient(x[i], propto=False, jacobian=True)
+                    except RuntimeError:
+                        v, g = None, None  # gradient failed: is the value itself defined?
+                    if v is None:
+                        v = _value_or_minus_inf(m, x[i])
                         if np.isfinite(v):
-                            lp[i], grad[i] = v, g  # a nonfinite gradient is kept and flagged below
+                            lp[i], grad[i] = v, np.nan  # finite value, unusable gradient
                         else:
                             lp[i] = -np.inf
+                    elif np.isfinite(v):
+                        lp[i], grad[i] = v, g  # a nonfinite gradient is kept and flagged below
                     else:
-                        v = m.log_density(x[i], propto=False, jacobian=True)
-                        lp[i] = v if np.isfinite(v) else -np.inf
-                except RuntimeError:  # BridgeStan raises outside the support / on Stan errors
-                    lp[i] = -np.inf
+                        lp[i] = -np.inf
+                else:
+                    lp[i] = _value_or_minus_inf(m, x[i])
 
         if not self.threaded:
             with _DEFAULT_BUILD_LOCK:
@@ -159,8 +171,9 @@ class StanDensity:
         """(N, D) unconstrained -> (N, P) constrained parameters (and transformed parameters
         with ``include_tp``), ordered as ``param_names(include_tp)``."""
         un = np.ascontiguousarray(u.detach().to("cpu", torch.float64))
-        return np.stack([self.model.param_constrain(np.ascontiguousarray(row), include_tp=include_tp, include_gq=False)
-                         for row in un])
+        with self._native():
+            return np.stack([self.model.param_constrain(np.ascontiguousarray(row), include_tp=include_tp,
+                                                        include_gq=False) for row in un])
 
     def to_names(self, u: Tensor, names: list[str]) -> np.ndarray:
         """(N, D) unconstrained draws -> (N, len(names)) values of the named parameters or
@@ -175,7 +188,17 @@ class StanDensity:
     def unconstrain(self, theta: np.ndarray) -> Tensor:
         """(N, P) constrained parameters (``param_names()`` order) -> (N, D) unconstrained."""
         theta = np.ascontiguousarray(theta, dtype=np.float64)  # BridgeStan needs C-contiguous rows
-        return torch.from_numpy(np.stack([self.model.param_unconstrain(np.ascontiguousarray(row)) for row in theta]))
+        with self._native():
+            return torch.from_numpy(np.stack([self.model.param_unconstrain(np.ascontiguousarray(row))
+                                              for row in theta]))
+
+
+def _value_or_minus_inf(m, x) -> float:
+    try:
+        v = m.log_density(x, propto=False, jacobian=True)
+    except RuntimeError:  # BridgeStan raises outside the support / on Stan errors
+        return -np.inf
+    return v if np.isfinite(v) else -np.inf
 
 
 def _bs_to_stan_name(n: str) -> str:
@@ -195,22 +218,55 @@ def stan_path(density: StanDensity, reference, grad_chunk: Optional[int] = None)
 MAKE_ARGS = ("STAN_THREADS=true",)
 
 
-def cache_key(source: str, stem: str) -> str:
-    """Directory name of a compiled model: the file stem plus a hash of the source text, the
-    BridgeStan version and the build flags. A changed source, BridgeStan version or flag gives a
-    new library path, so a stale library is never reused or already loaded under the same
-    name, and different models with the same file name never collide."""
-    import hashlib
+BUILD_ENV = ("CXX", "CC", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "LDLIBS", "STANCFLAGS", "STAN_THREADS", "O",
+             "TBB_CXX_TYPE", "BRIDGESTAN")
+
+
+def toolchain_identity() -> str:
+    """Everything outside the model source that determines the compiled library: the BridgeStan
+    Python and native installation (path and version), its make/local configuration, build
+    environment variables, and the C++ compiler's version string."""
+    import subprocess
+    from pathlib import Path
     import bridgestan as bs
-    h = hashlib.sha256("\0".join([source, bs.__version__, *MAKE_ARGS]).encode()).hexdigest()[:16]
+    from bridgestan.compile import get_bridgestan_path
+    root = Path(get_bridgestan_path())
+    local = root / "make" / "local"
+    cxx = os.environ.get("CXX", "g++")
+    try:
+        cxx_version = subprocess.run([cxx, "--version"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        cxx_version = "unknown"
+    parts = [bs.__version__, str(root.resolve()), local.read_text() if local.exists() else "",
+             *(f"{k}={os.environ.get(k, '')}" for k in BUILD_ENV), cxx, cxx_version, *MAKE_ARGS]
+    return "\0".join(parts)
+
+
+def cache_key(source: str, stem: str, toolchain: Optional[str] = None) -> str:
+    """Directory name of a compiled model: the file stem plus a hash of the source text and the
+    toolchain identity (``toolchain_identity``). Any change gives a new library path, so a stale
+    library is never reused or already loaded under the same name, and different models with
+    the same file name never collide."""
+    import hashlib
+    tc = toolchain if toolchain is not None else toolchain_identity()
+    h = hashlib.sha256("\0".join([source, tc]).encode()).hexdigest()[:16]
     return f"{stem}-{h}"
+
+
+def compile_lock_path():
+    """One lock for every nrptorch compilation using this BridgeStan installation: models with
+    different keys still share BridgeStan's own build products (e.g. src/bridgestan_threads.o)."""
+    from pathlib import Path
+    from bridgestan.compile import get_bridgestan_path
+    return Path(get_bridgestan_path()) / ".nrptorch_compile.lock"
 
 
 def compile_threaded(stan_file: str, cache_dir: Optional[str] = None) -> str:
     """Compile ``stan_file`` with STAN_THREADS=true into a content-addressed directory under
     ``cache_dir`` (default $NRPTORCH_STAN_CACHE or ~/.cache/nrptorch/stan); return the library
-    path. Compilation holds a file lock and publishes the directory with an atomic rename, so
-    concurrent processes never see a partial library. Models with ``#include`` are refused (their
+    path. Compilation holds a lock shared by all nrptorch compilations against the same BridgeStan
+    installation (``compile_lock_path``) and publishes the directory with an atomic rename, so
+    concurrent processes never see a partial library or race on BridgeStan's shared objects. Models with ``#include`` are refused (their
     dependencies would not be part of the cache key)."""
     import fcntl
     import shutil
@@ -228,7 +284,7 @@ def compile_threaded(stan_file: str, cache_dir: Optional[str] = None) -> str:
     lib = final / "model_model.so"
     if lib.exists():
         return str(lib)
-    with open(cache / f"{key}.lock", "w") as lock:
+    with open(compile_lock_path(), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if lib.exists():  # another process finished while we waited
             return str(lib)
