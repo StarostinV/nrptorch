@@ -156,7 +156,7 @@ for j, (a, ab, col, name) in enumerate(zip(ax_s, ax_b, (C_NRPT, C_RPT),
     a.set_xlim(lo[0], hi[0]); a.set_ylim(lo[1], hi[1]); a.set_aspect("equal")
     a.set_xticks([]); a.set_yticks([])
     a.set_title(name, loc="left", color=INK, fontweight="bold" if j == 0 else "normal")
-    a.annotate("start", mu[start_mode], xytext=(18, 18), textcoords="offset points", color=MUTED,
+    a.annotate("start", mu[start_mode], xytext=(34, 18), textcoords="offset points", color=MUTED,
                fontsize=12, arrowprops=dict(arrowstyle="-", color=MUTED, lw=0.8))
     dots.append(a.scatter([], [], s=18, color=col, alpha=0.5, lw=0))
     cur.append(a.scatter([], [], s=60, color=col, edgecolor="white", lw=1.2, zorder=5))
@@ -195,7 +195,8 @@ def draw(f):
     for k, _, name, _ in LINES:
         y = np.maximum(tv[k][:u + 1], 1e-2)
         lns[k].set_data(sw, y)
-        labs[k].set_position((u + 8, y[-1])); labs[k].set_text(f"{name} {tv[k][u]:.2f}")
+        lift = 1.3 if k == "w" else 1.0  # RWM and RPT start together: keep the labels apart
+        labs[k].set_position((u + 8, y[-1] * lift)); labs[k].set_text(f"{name} {tv[k][u]:.2f}")
     ax_s[0].set_xlabel(f"sweep {u + 1}", color=MUTED)
     return []
 
