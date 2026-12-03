@@ -7,3 +7,4 @@ dist/
 *.pt
 benchmarks/results/*.tmp
 .venv
+STATE.md

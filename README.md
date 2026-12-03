@@ -17,7 +17,7 @@ density evaluations. Over 4 seeds of this setting the error after 600 sweeps is 
 [0.035, 0.044] for NRPT and 0.26 [0.16, 0.35] for reversible PT (script:
 [`docs/figures/make_animation.py`](docs/figures/make_animation.py)).*
 
-Design: [`docs/SPEC.md`](docs/SPEC.md). Status and decisions: [`STATE.md`](STATE.md).
+Design: [`docs/SPEC.md`](docs/SPEC.md), [`docs/XRR_BENCHMARK_DESIGN.md`](docs/XRR_BENCHMARK_DESIGN.md), [`docs/EXPLORERS_DESIGN.md`](docs/EXPLORERS_DESIGN.md).
 License: MIT.
 
 ## How it works
