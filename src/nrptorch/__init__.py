@@ -4,13 +4,13 @@ from .exchange import deo_kernel, pair_lower_indices, permute_slots, update_roun
 from .ensemble import DEMove, StretchMove
 from .explorers import HMC, MALA, RandomWalkMH, hmc_kernel, mala_kernel, rwm_kernel
 from .mixture import Cycle, Mixture
-from .paths import DiagNormalReference, GeometricPath, ShapeError
+from .paths import DiagNormalReference, GeometricPath, MultivariateNormalReference, ShapeError
 from .sampler import NRPT, NonFiniteError, SampleResult, SweepRandomness, sweep_kernel
 from .state import Diagnostics, NRPTState
 from .untempered import Untempered, UntemperedState
 
 __all__ = [
-    "NRPT", "GeometricPath", "RandomWalkMH", "DiagNormalReference", "NRPTState", "Diagnostics",
+    "NRPT", "GeometricPath", "RandomWalkMH", "DiagNormalReference", "MultivariateNormalReference", "NRPTState", "Diagnostics",
     "SampleResult", "SweepRandomness", "ShapeError", "NonFiniteError", "sweep_kernel",
     "MALA", "HMC", "StretchMove", "DEMove", "Mixture", "Cycle", "Untempered", "UntemperedState", "mala_kernel", "hmc_kernel", "deo_kernel", "pair_lower_indices", "permute_slots", "update_round_trips", "rwm_kernel",
 ]
