@@ -73,29 +73,64 @@ Kernels, generalized from `benchmarks/ensemble.py` (which is bitwise-checked aga
 torchemcee for E = 1):
 - `StretchMove(a=2.0)`: y = c - (c - x) Z, accept iff (D-1) log Z + ell_k(y) - ell_k(x) > log V,
   with ell_k = log q + beta_k s, the tempered density of that slot.
-- `DEMove(gamma0=None, p_jump=0.0, sigma=1e-5)`: y = x + gamma (c_b - c_a),
-  gamma = step * gamma0 * (1 + sigma n), gamma0 = 2.38 / sqrt(2D); with probability p_jump per
-  ensemble and call the base step is 1 (ter Braak 2006 mode jump). Symmetric proposal.
+- `DEMove(gamma0=None, sigma=1e-5, adapt=True)`: y = x + gamma (c_b - c_a),
+  gamma = step * gamma0 * (1 + sigma n), gamma0 = 2.38 / sqrt(2D) by default. Symmetric proposal.
+  The ter Braak (2006) mode jump is `DEMove(gamma0=1.0, adapt=False)` inside a `Mixture`
+  (section 3a); the benchmark's built-in `p_jump` becomes that mixture.
 
 One kernel call = two half-updates = one density evaluation per walker, the same cost as one
 RWM step. Nonfinite proposals: rejected and counted, as for every explorer.
 
 Adaptation:
+- Every explorer gets `adapt: bool = True` and an optional `target_accept` override. With
+  `adapt=False` its step size stays at its initial value through warmup.
 - Stretch: `a` fixed (literature default 2); no step size, no preconditioner (affine-invariant).
   The stored step_size and precond_diag are ignored and documented as unused.
 - DE: the slot's `step_size` multiplies gamma0 and is tuned by the existing Robbins-Monro rule
-  toward `target_accept = 0.234`. Rationale: fixed gamma gave 0.1% acceptance on XRR. Frozen after
-  warmup, so sampling stays exactly invariant. Preconditioner unused (DE differences already
-  carry the scale).
+  toward `target_accept = 0.234` unless `adapt=False`. Rationale: fixed gamma gave 0.1% acceptance
+  on XRR. Frozen after warmup, so sampling stays exactly invariant. Preconditioner unused (DE
+  differences already carry the scale).
 
-## 4. Untempered sampler: `Chains`
+## 3a. Mixing local kernels, each with its own tuning
+
+User's typical setup (3 Dec 2026): two DE moves, a fixed gamma0 = 1 move for jumps between modes
+plus a tuned small-step move. General request: mix any local kernels, each tuned separately.
 
 ```python
-Chains(path, explorer, n_chains=C, n_groups=G, ensemble_size=None, n_local_steps=1,
+Mixture([(DEMove(gamma0=1.0, adapt=False), 0.1),     # mode jumps, never tuned
+         (DEMove(), 0.9)])                           # tuned toward 0.234
+Mixture([(RandomWalkMH(), 0.5), (HMC(n_leapfrog=8), 0.5)])
+Cycle([DEMove(), HMC()])                             # apply in order on every call
+```
+
+Validity: each component leaves every slot's pi_k invariant, so (a) a mixture whose component
+choice is random and independent of the state, and (b) a fixed-order composition, are invariant
+too. Both hold at every temperature, and inside `Untempered`.
+
+Selection unit for `Mixture`: one component draw per row (per ensemble if any component is an
+ensemble kernel, so all walkers of an ensemble use the same move in that call, as the
+benchmark's per-ensemble jump does). Each component runs once on the subset of units that chose
+it; every component's randomness is drawn at full size so RNG consumption does not depend on the
+choices (reproducible, checkpoint-exact). Option `select="call"`: one draw for the whole batch
+per call (static shapes; for `torch.compile` later).
+
+Tuning: each component m has its own step size per slot (and per group); the preconditioner is
+shared (it estimates the target's scale from draws, not a property of a move). State gets an
+optional field `component_step_size` (M, K) or (M, G, K), used only with `Mixture`/`Cycle`;
+single explorers keep `step_size` as now (bit-identical). Robbins-Monro updates component m at
+slot k from that sweep's acceptance over the units that used m; no update when m was not
+chosen. Diagnostics gain per-component local attempts/accepts (M, K), so the summary reports each
+move's acceptance per temperature. Checkpoint version bumps; explorer config records the
+components, weights and adapt flags; existing checkpoints load unchanged.
+
+## 4. Untempered sampler: `Untempered`
+
+```python
+Untempered(path, explorer, n_chains=C, n_groups=G, ensemble_size=None, n_local_steps=1,
        nonfinite="count", device=..., dtype=..., seed=0)
-state = chains.initialize()                     # reference draws (prior) or explicit x0 (C, D)
-state, info = chains.warmup(state, n_sweeps, adapt_local=True)
-result = chains.sample(state, n_sweeps, thin=1)  # result.samples: (S, C, D)
+state = sampler.initialize()                     # reference draws (prior) or explicit x0 (C, D)
+state, info = sampler.warmup(state, n_sweeps, adapt_local=True)
+result = sampler.sample(state, n_sweeps, thin=1)  # result.samples: (S, C, D)
 ```
 
 - Target = the path at beta = 1: ell = log q + s. Every existing explorer runs unchanged on
@@ -115,8 +150,8 @@ This also replaces the hand-written baselines in `benchmarks/run.py` (`run_rwm`,
 `run_ensemble_gmm`) with library calls. Benchmark records produced before the change remain valid
 for their commit; new records state which code produced them.
 
-Pyro / sbi: `PyroModelPath` is already a path, so `Chains(PyroModelPath(model), HMC())` works
-with no adapter changes. `NRPTPyro.run` gains `sampler="nrpt" | "chains"` (default unchanged).
+Pyro / sbi: `PyroModelPath` is already a path, so `Untempered(PyroModelPath(model), HMC())` works
+with no adapter changes. `NRPTPyro.run` gains `sampler="nrpt" | "untempered"` (default unchanged).
 The sbi adapter (next design) targets the path interface and so gets both samplers for free.
 
 ## 5. Tests (before any benchmark)
@@ -127,8 +162,8 @@ The sbi adapter (next design) targets the path interface and so gets both sample
    reproduces the vectorized NRPT sweep with an ensemble explorer exactly, including the
    (E, W, S) reshaping and the grouped case.
 3. Product-law invariance from exact tempered draws (existing M1 test) with stretch, DE and
-   DE with p_jump = 0.1: means, full cross-covariance, mixed fourth moments, |z| < 5.
-4. `Chains`: correlated Gaussian, analytic moments, for RWM, MALA, HMC, stretch, DE; grouped
+   `Mixture` of DE(gamma0 = 1, fixed) and tuned DE, and `Mixture`/`Cycle` of RWM and HMC: means, full cross-covariance, mixed fourth moments, |z| < 5.
+4. `Untempered`: correlated Gaussian, analytic moments, for RWM, MALA, HMC, stretch, DE; grouped
    targets use their own group's density; checkpoint split/resume reproduces an uninterrupted run
    bitwise.
 5. Existing explorers: NRPT output bit-identical before and after the change (fixed seed, saved
@@ -153,13 +188,15 @@ XRR calibration set. One seed first (screen), three seeds only for contrasts tha
 
 ## 7. README after this lands
 
-A "which sampler when" table drawn from the benchmarks: unimodal -> `Chains` with MALA/HMC
+A "which sampler when" table drawn from the benchmarks: unimodal -> `Untempered` with MALA/HMC
 (RWM without gradients); multimodal, D <= 8 -> NRPT; no gradients -> RWM or DE, ensemble moves
 with the caveat above. One line noting that the torchmcee methods moved here.
 
-## 8. Open questions for the user
+## 8. Decisions and open questions
 
+Decided by the user, 3 Dec 2026: sampler name `Untempered`; DE tuning per move, with mixtures of
+separately tuned kernels (section 3a) as the general mechanism; ships in 0.2.0, not 0.1.0.
+
+Open:
 1. Walker axis across ladders (section 2) instead of the (B, K, W, D) axis sketched earlier — OK?
-2. DE step adaptation on by default (section 3), stretch `a` fixed — OK?
-3. Name of the untempered sampler: `Chains` (proposed), `MCMC`, or `Untempered`?
-4. Should v0.1.0 wait for this, or release now (NRPT + RWM/MALA/HMC + Pyro) and ship this as 0.2?
+2. Mixture selection unit: per row / per ensemble (proposed) vs one draw per call.
