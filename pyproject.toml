@@ -1,21 +1,41 @@
 [project]
 name = "nrptorch"
-version = "0.0.1"
+dynamic = ["version"]
 description = "GPU-native nonreversible parallel tempering in PyTorch"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Vladimir Starostin" }]
 requires-python = ">=3.10"
 dependencies = ["torch>=2.1", "numpy"]
+keywords = ["parallel tempering", "MCMC", "Bayesian inference", "multimodal sampling", "pytorch", "GPU"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.urls]
+Homepage = "https://github.com/StarostinV/nrptorch"
+Source = "https://github.com/StarostinV/nrptorch"
+Issues = "https://github.com/StarostinV/nrptorch/issues"
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-timeout", "scipy", "arviz"]
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "nrptorch.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

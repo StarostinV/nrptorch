@@ -6,7 +6,7 @@ all local moves batched on the device, deterministic even/odd swaps, exact
 reference refreshes, adaptive temperature schedules, and diagnostics that say when
 a run should not be trusted.
 
-![Nonreversible vs reversible parallel tempering on a 2-D Gaussian mixture](docs/figures/nrpt_gmm2d.gif)
+![Nonreversible vs reversible parallel tempering on a 2-D Gaussian mixture](https://raw.githubusercontent.com/StarostinV/nrptorch/main/docs/figures/nrpt_gmm2d.gif)
 
 *Nonreversible and reversible parallel tempering differ only in the swap schedule
 (alternating even/odd pairs vs a random parity each sweep): same 32 temperatures,
@@ -16,9 +16,9 @@ estimated weights (outlines: true weights). Right: error of the weights over swe
 "no tempering" is 256 random-walk chains with the same density evaluations. Over 4
 seeds the error after 1,200 sweeps is 0.09 [0.057, 0.108] for NRPT and 0.34
 [0.31, 0.38] for reversible PT (script:
-[`docs/figures/make_animation.py`](docs/figures/make_animation.py)).*
+[`docs/figures/make_animation.py`](https://github.com/StarostinV/nrptorch/blob/main/docs/figures/make_animation.py)).*
 
-Design: [`docs/SPEC.md`](docs/SPEC.md), [`docs/XRR_BENCHMARK_DESIGN.md`](docs/XRR_BENCHMARK_DESIGN.md), [`docs/EXPLORERS_DESIGN.md`](docs/EXPLORERS_DESIGN.md).
+Design: [`docs/SPEC.md`](https://github.com/StarostinV/nrptorch/blob/main/docs/SPEC.md), [`docs/XRR_BENCHMARK_DESIGN.md`](https://github.com/StarostinV/nrptorch/blob/main/docs/XRR_BENCHMARK_DESIGN.md), [`docs/EXPLORERS_DESIGN.md`](https://github.com/StarostinV/nrptorch/blob/main/docs/EXPLORERS_DESIGN.md).
 License: MIT.
 
 ## How it works
@@ -45,6 +45,15 @@ target in persistent sweeps, so a round trip takes O(K) sweeps instead of the O(
 of randomly chosen swap pairs (Syed et al., 2019). The local kernel is pluggable:
 NRPT decides how states move between temperatures; the explorer decides how they
 move at one temperature.
+
+## Installation
+
+```
+pip install nrptorch
+```
+
+Requires Python >= 3.10 and PyTorch >= 2.1 (install the CUDA build of PyTorch first
+for GPU runs). From source: `pip install -e ".[dev]"`.
 
 ## Usage
 
@@ -87,10 +96,10 @@ with the identical local kernel (an independent coin per ladder and sweep).
 All numbers: RTX 3060, float32, same number of target-density evaluations per sweep
 for every method (NRPT and reversible PT: B ladders × K temperatures; untempered RWM:
 B·K chains), 4096 warmup + 8192 production sweeps, 3 seeds. Every target has an exact
-or analytic ground truth. Code: [`benchmarks/`](benchmarks); raw records:
-[`docs/results/`](docs/results); figures: `python docs/figures/make_benchmark_figures.py`.
+or analytic ground truth. Code: [`benchmarks/`](https://github.com/StarostinV/nrptorch/tree/main/benchmarks); raw records:
+[`docs/results/`](https://github.com/StarostinV/nrptorch/tree/main/docs/results); figures: `python docs/figures/make_benchmark_figures.py`.
 
-![Mode-weight error](docs/figures/fig_mode_weights.png)
+![Mode-weight error](https://raw.githubusercontent.com/StarostinV/nrptorch/main/docs/figures/fig_mode_weights.png)
 
 **Mode weights.** Error = total variation between the estimated and the true
 mode/component weights (exact for Gaussian mixtures via `E_p[r_m(X)] = w_m`).
@@ -110,7 +119,7 @@ Tempering pays only when there are modes to cross.
 very high ESS while missing most of the mass (weight error 0.47–0.75). The
 benchmark therefore always reports accuracy against the truth, not only ESS/R-hat.
 
-![GPU throughput](docs/figures/fig_throughput.png)
+![GPU throughput](https://raw.githubusercontent.com/StarostinV/nrptorch/main/docs/figures/fig_throughput.png)
 
 **Throughput.** On the GPU the time per sweep is nearly constant (1.7–2 ms) from
 8 to 16,384 states for a cheap density, i.e. extra temperatures and ladders are
@@ -139,7 +148,7 @@ is judged by calibration over prior-drawn curves (KS of the posterior position o
 the true parameters, with a null that accounts for MCMC dependence) and by whether
 the posterior contains the solutions found by a trained neural posterior estimator,
 by brute-force fits, and the simulating parameters. See
-[`docs/XRR_BENCHMARK_DESIGN.md`](docs/XRR_BENCHMARK_DESIGN.md).
+[`docs/XRR_BENCHMARK_DESIGN.md`](https://github.com/StarostinV/nrptorch/blob/main/docs/XRR_BENCHMARK_DESIGN.md).
 
 ## Contracts
 
@@ -162,7 +171,7 @@ by brute-force fits, and the simulating parameters. See
 pip install -e ".[dev]" && pytest -q
 ```
 
-101 library tests. Highlights: an independent scalar (loop) implementation that the
+116 library tests. Highlights: an independent scalar (loop) implementation that the
 vectorized sweep must reproduce exactly from the same random numbers; product-law
 invariance from exact tempered draws (means, full cross-covariance, mixed fourth
 moments); the adapted barrier against an analytic value (1.866 vs 1.872);
