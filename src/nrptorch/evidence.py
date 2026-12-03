@@ -192,7 +192,7 @@ def _loo_logsumexp(x: Tensor) -> Tensor:
 
 def evidence_result(acc: EvidenceAccumulator) -> EvidenceResult:
     """Estimates for the accumulator's layout. Memory O(B K): leave-one-unit-out statistics
-    use prefix/suffix log-sum-exp (stepping stone) and centered sums (TI)."""
+    use prefix/suffix log-sum-exp (stepping stone) and prefix/suffix Chan combinations (TI)."""
     B, K = acc.betas.shape
     W, G = acc.unit_size, acc.n_groups
     U = B // W
@@ -224,15 +224,10 @@ def evidence_result(acc: EvidenceAccumulator) -> EvidenceResult:
                if Ug >= 2 else None)
         return full, per, loo
 
-    # ---- TI from centered sums: subsets = all units, one unit, all but one unit
-    c = (nf_u * mu_u).sum(1, keepdim=True) / nf_u.sum(1, keepdim=True).clamp(min=1)  # (G,1,K) center
-    a1 = nf_u * (mu_u - c)  # (G, Ug, K) sum of (x - c) per unit
-    q = m2_u + nf_u * (mu_u - c) ** 2  # sum of (x - c)^2 per unit
-
-    def moments(n_, a_, q_, ninf_):
-        mean = c[:, 0] if a_.dim() == 2 else c
-        mean = mean + a_ / n_.clamp(min=1)
-        m2_ = (q_ - a_ * a_ / n_.clamp(min=1)).clamp(min=0)
+    # ---- TI moments for subsets = all units, one unit, all but one unit. Units keep their own
+    # Welford (count, mean, M2); subsets are formed with Chan combinations (prefix/suffix scans
+    # for leave-one-out), which never subtract large sums: O(U) memory, no cancellation.
+    def moments(n_, mean, m2_, ninf_):
         var = m2_ / (n_ - 1).clamp(min=1)
         mean = torch.where(ninf_ > 0, torch.full_like(mean, NINF), mean)  # E[s] = -inf
         return mean, var
@@ -244,11 +239,21 @@ def evidence_result(acc: EvidenceAccumulator) -> EvidenceResult:
             z = z - (hh ** 2 * (var[..., 1:] - var[..., :-1]) / 12).sum(-1)
         return z
 
-    mean_full, var_full = moments(nf_u.sum(1), a1.sum(1), q.sum(1), ninf_u.sum(1))  # (G, K)
-    mean_one, var_one = moments(nf_u, a1, q, ninf_u)  # (G, Ug, K)
+    zero = torch.zeros(G, K, dtype=F64, device=dev)
+    pre = [(zero, zero, zero)]  # combined statistics of units < u
+    for u in range(Ug):
+        pre.append(_combine(*pre[-1], nf_u[:, u], mu_u[:, u], m2_u[:, u]))
+    suf = [(zero, zero, zero)]  # combined statistics of units > u (built from the end)
+    for u in range(Ug - 1, -1, -1):
+        suf.append(_combine(nf_u[:, u], mu_u[:, u], m2_u[:, u], *suf[-1]))
+    suf = suf[::-1]  # suf[u] = units >= u
+    ninf_tot = ninf_u.sum(1)  # (G, K) integer-valued counts: exact subtraction
+    mean_full, var_full = moments(*pre[Ug], ninf_tot)  # (G, K)
+    mean_one, var_one = moments(nf_u, mu_u, m2_u, ninf_u)  # (G, Ug, K)
     if Ug >= 2:
-        mean_loo, var_loo = moments(nf_u.sum(1, keepdim=True) - nf_u, a1.sum(1, keepdim=True) - a1,
-                                    q.sum(1, keepdim=True) - q, ninf_u.sum(1, keepdim=True) - ninf_u)
+        loo = [_combine(*pre[u], *suf[u + 1]) for u in range(Ug)]
+        mean_loo, var_loo = moments(torch.stack([x[0] for x in loo], 1), torch.stack([x[1] for x in loo], 1),
+                                    torch.stack([x[2] for x in loo], 1), ninf_tot[:, None] - ninf_u)
     est = {}
     for name, lse, sign in (("ss", lse_f_u, 1.0), ("ss_reverse", lse_r_u, -1.0)):
         full, per, loo = ss(lse, sign)

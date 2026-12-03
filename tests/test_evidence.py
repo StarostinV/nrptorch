@@ -268,3 +268,16 @@ def test_review_r2_edge_cases():
     big.update(torch.tensor([[1e155, 1e155]], dtype=F64))
     merged = big.merge(EvidenceAccumulator(torch.tensor([[0.0, 1.0]], dtype=F64)))
     assert torch.equal(merged.m2, big.m2) and torch.equal(merged.mean, big.mean)
+
+
+def test_ti_moments_have_no_cancellation():
+    """Review r3: unit means far from the group mean (+-1e9) must not erase the within-unit
+    variance (a centered-sum formula returned 0 for corrected TI and its MCSE here)."""
+    t = lambda x: torch.tensor(x, dtype=F64)  # noqa: E731
+    a = EvidenceAccumulator(t([[0, 1], [0, 1]]))
+    m, d = t([[1e9, -1e9], [-1e9, 1e9]]), t([[1, 2], [3, 4]])
+    a.update(m - d)
+    a.update(m + d)
+    e = a.result()
+    assert torch.allclose(e.log_z_units["ti_corrected"], t([-0.5, -7 / 6]), atol=1e-6)
+    assert abs(e.mcse_ti_corrected - 1 / 3) < 1e-6
