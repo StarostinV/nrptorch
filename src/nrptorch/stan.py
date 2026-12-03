@@ -218,14 +218,10 @@ def stan_path(density: StanDensity, reference, grad_chunk: Optional[int] = None)
 MAKE_ARGS = ("STAN_THREADS=true",)
 
 
-# Variables BridgeStan's makefiles read that change the compiled code. The cache supports only
-# the default build configuration (none of these set, no make/local): fingerprinting arbitrary
-# toolchains cannot be made complete, and BridgeStan's shared objects (src/bridgestan_threads.o)
-# are not rebuilt when flags change, so a custom configuration could link stale objects.
-BUILD_ENV = ("CXX", "CC", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "LDLIBS", "STANC", "STANCFLAGS", "STAN_OPENCL",
-             "STAN_THREADS", "STAN_MPI", "BRIDGESTAN_AD_HESSIAN", "CXXFLAGS_THREADS", "CXXFLAGS_OPTIM", "O",
-             "TBB_CXX_TYPE", "MAKEFLAGS", "MFLAGS")
-CUSTOM_TOOLCHAIN_ENV = "NRPTORCH_STAN_CUSTOM_TOOLCHAIN"
+# Builds run in a subprocess with a clean environment (only these variables pass through) and an
+# explicitly pinned compiler, so no Make or compiler variable of the caller can change the build
+# (a denylist cannot be complete: GNU Make reads many variables, and empty values matter).
+PASSTHROUGH_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL")
 
 
 def _bridgestan_root():
@@ -234,38 +230,49 @@ def _bridgestan_root():
     return Path(get_bridgestan_path()).resolve()
 
 
-def check_build_configuration() -> list[str]:
-    """Raise unless the default build configuration is in effect; return the customizations
-    found (empty by default). Setting $NRPTORCH_STAN_CUSTOM_TOOLCHAIN=1 accepts customizations:
-    they then enter the cache key, but BridgeStan's shared objects are not rebuilt for them, so
-    use a BridgeStan installation dedicated to that configuration."""
-    custom = [f"{k}={os.environ[k]}" for k in BUILD_ENV if os.environ.get(k)]
+def default_compiler() -> str:
+    """Absolute path of the compiler builds are pinned to (BridgeStan's platform default)."""
+    import shutil
+    import sys
+    name = "clang++" if sys.platform == "darwin" else "g++"
+    path = shutil.which(name)
+    if path is None:
+        raise RuntimeError(f"C++ compiler {name!r} not found on PATH")
+    return os.path.realpath(path)
+
+
+def check_build_configuration() -> None:
+    """The only build input not controlled by the clean environment is BridgeStan's own
+    make/local file: refuse to build when it exists (use a BridgeStan installation without it)."""
     local = _bridgestan_root() / "make" / "local"
     if local.exists():
-        custom.append(f"make/local={local.read_text()}")
-    if custom and os.environ.get(CUSTOM_TOOLCHAIN_ENV) != "1":
-        raise RuntimeError(f"custom Stan build configuration found ({'; '.join(c.split('=')[0] for c in custom)}); "
-                           f"unset it, or set {CUSTOM_TOOLCHAIN_ENV}=1 with a dedicated BridgeStan installation")
-    return custom
+        raise RuntimeError(f"{local} customizes the Stan build; nrptorch's cache supports only the default "
+                           "configuration (remove it or use another BridgeStan installation)")
+
+
+def make_args(cxx: Optional[str] = None) -> list[str]:
+    return [*MAKE_ARGS, f"CXX={cxx or default_compiler()}"]
 
 
 def toolchain_identity() -> str:
-    """What besides the model source determines the compiled library under the supported
-    configuration: the BridgeStan Python and native versions and path, the default compiler's
-    version string (checked), the make arguments, and any accepted customizations."""
+    """What besides the model source determines the compiled library: the BridgeStan Python
+    version, the native installation (path and the contents of src/version.hpp), the pinned
+    compiler (path and checked ``--version``) and the make arguments."""
+    import hashlib
     import subprocess
     import bridgestan as bs
     root = _bridgestan_root()
-    custom = check_build_configuration()
-    cxx = "g++"
+    check_build_configuration()
+    cxx = default_compiler()
     try:
         r = subprocess.run([cxx, "--version"], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as e:
         raise RuntimeError(f"cannot run the C++ compiler {cxx!r}: {e}") from e
     if r.returncode != 0 or not r.stdout.strip():
         raise RuntimeError(f"{cxx} --version failed: {r.stderr.strip()[:200]}")
-    native = (root / "VERSION").read_text().strip() if (root / "VERSION").exists() else root.name
-    return "\0".join([bs.__version__, str(root), native, r.stdout, *MAKE_ARGS, *custom])
+    vfile = root / "src" / "version.hpp"
+    native = hashlib.sha256(vfile.read_bytes()).hexdigest() if vfile.exists() else "no-version-file"
+    return "\0".join([bs.__version__, str(root), native, cxx, r.stdout, *make_args(cxx)])
 
 
 def cache_key(source: str, stem: str, toolchain: Optional[str] = None) -> str:
@@ -281,35 +288,61 @@ def cache_key(source: str, stem: str, toolchain: Optional[str] = None) -> str:
 
 def compile_lock_path():
     """Lock shared by every nrptorch compilation using this BridgeStan installation (different
-    models still share BridgeStan's own build products)."""
+    models and caches still share BridgeStan's own build products)."""
     return _bridgestan_root() / ".nrptorch_compile.lock"
 
 
-def _open_lock(cache):
-    """The installation-wide lock if it can be opened for writing; otherwise (read-only
-    installation, lock owned by another user) a lock in the cache directory, which coordinates
-    processes sharing that cache only."""
-    import warnings
-    try:
-        return open(compile_lock_path(), "a")
-    except OSError as e:
-        warnings.warn(f"cannot open {compile_lock_path()} ({e}); locking per cache directory only")
-        return open(cache / ".compile.lock", "a")
+class _CompileLocks:
+    """Always the cache-directory lock, then (same order everywhere, so no deadlock) the
+    installation lock when it can be opened: processes sharing a cache always exclude each
+    other, and processes sharing an installation do whenever they can write its lock."""
+
+    def __init__(self, cache):
+        self.cache = cache
+
+    def __enter__(self):
+        import fcntl
+        import warnings
+        self.files = [open(self.cache / ".compile.lock", "a")]
+        fcntl.flock(self.files[0], fcntl.LOCK_EX)
+        try:
+            f = open(compile_lock_path(), "a")
+        except OSError as e:
+            warnings.warn(f"cannot open {compile_lock_path()} ({e}); locking per cache directory only")
+        else:
+            self.files.append(f)
+            fcntl.flock(f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        for f in reversed(self.files):
+            f.close()  # releases the flock
+
+
+def _build(stan_file, root, args) -> str:
+    """Run BridgeStan's compiler in a subprocess with the clean environment."""
+    import subprocess
+    import sys
+    env = {k: os.environ[k] for k in PASSTHROUGH_ENV if k in os.environ}
+    code = ("import sys, bridgestan as bs; bs.set_bridgestan_path(sys.argv[1]); "
+            "print(bs.compile_model(sys.argv[2], make_args=sys.argv[3:]))")
+    r = subprocess.run([sys.executable, "-c", code, str(root), str(stan_file), *args],
+                       capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        raise RuntimeError(f"Stan compilation failed:\n{(r.stderr or r.stdout)[-2000:]}")
+    return r.stdout.strip().splitlines()[-1]
 
 
 def compile_threaded(stan_file: str, cache_dir: Optional[str] = None) -> str:
     """Compile ``stan_file`` with STAN_THREADS=true into a content-addressed directory under
     ``cache_dir`` (default $NRPTORCH_STAN_CACHE or ~/.cache/nrptorch/stan); return the library
-    path. Only the default build configuration is supported (``check_build_configuration``).
-    Compilation holds a lock shared by all nrptorch compilations against the same BridgeStan
-    installation (``compile_lock_path``) and publishes the directory with an atomic rename, so
-    concurrent processes never see a partial library. Models with ``#include`` are refused
-    (their dependencies would not be part of the cache key)."""
-    import fcntl
+    path. The build runs in a clean environment with a pinned compiler (only BridgeStan's
+    default configuration is supported), under ``_CompileLocks``, and the directory is published
+    with an atomic rename, so concurrent processes never see a partial library. Models with
+    ``#include`` are refused (their dependencies would not be part of the cache key)."""
     import shutil
     import tempfile
     from pathlib import Path
-    import bridgestan as bs
     src = Path(stan_file)
     source = src.read_text()
     if "#include" in source:
@@ -321,14 +354,13 @@ def compile_threaded(stan_file: str, cache_dir: Optional[str] = None) -> str:
     lib = final / "model_model.so"
     if lib.exists():
         return str(lib)
-    with _open_lock(cache) as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _CompileLocks(cache):
         if lib.exists():  # another process finished while we waited
             return str(lib)
         tmp = Path(tempfile.mkdtemp(prefix=f".{key}.", dir=cache))
         try:
             (tmp / "model.stan").write_text(source)
-            built = Path(bs.compile_model(tmp / "model.stan", make_args=list(MAKE_ARGS)))
+            built = Path(_build(tmp / "model.stan", _bridgestan_root(), make_args()))
             if built.name != "model_model.so":
                 built.rename(tmp / "model_model.so")
             os.rename(tmp, final)
