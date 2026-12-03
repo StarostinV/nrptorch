@@ -409,3 +409,28 @@ def test_review_r7_fallbacks():
     path = GeometricPath(mp.log_prior, mp.sample_prior, log_likelihood=mp.log_likelihood)
     out = _ell_and_grad(path, torch.tensor([[-1000.0]], dtype=F64), torch.tensor([1.0], dtype=F64))
     assert out is not None
+
+
+def test_masked_observations_outside_support_are_ignored():
+    """Review r8: a masked (held-out) observation outside its support must not truncate the
+    posterior (Pyro's validation ignores masks); an unmasked one must."""
+    def site_mask():
+        a = pyro.sample("a", dist.LogNormal(torch.tensor(0.0, dtype=F64), 1.0))
+        with poutine.mask(mask=False):
+            pyro.sample("heldout", dist.Uniform(torch.zeros_like(a), a), obs=torch.tensor(1.0, dtype=F64))
+
+    def tensor_mask(y, m):
+        a = pyro.sample("a", dist.LogNormal(torch.tensor(0.0, dtype=F64), 1.0))
+        with pyro.plate("d", 2):
+            with poutine.mask(mask=m):
+                pyro.sample("y", dist.Uniform(torch.zeros_like(a), a), obs=y)
+
+    u = torch.tensor([[-1.0], [1.0]], dtype=F64)  # a = e^-1 < 1, a = e
+    for vec in (True, False):
+        ll = PyroModelPath(site_mask, vectorize=vec).log_likelihood(u)
+        assert torch.equal(ll, torch.zeros(2, dtype=F64))
+        y = torch.tensor([0.2, 1.0], dtype=F64)
+        ll = PyroModelPath(tensor_mask, (y, torch.tensor([True, False])), vectorize=vec).log_likelihood(u)
+        assert torch.allclose(ll, torch.tensor([1.0, -1.0], dtype=F64))  # only y=0.2 counts: -log a
+        ll = PyroModelPath(tensor_mask, (y, torch.tensor([True, True])), vectorize=vec).log_likelihood(u)
+        assert ll[0] == float("-inf") and torch.isfinite(ll[1])

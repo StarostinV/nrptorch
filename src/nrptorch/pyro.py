@@ -143,6 +143,34 @@ def _is_validation_error(e: BaseException) -> bool:
     return False
 
 
+def _observed_site_valid(site) -> bool:
+    """One state, one observed site: parameters valid and every unmasked observation inside the
+    support. Site masks (poutine.mask) and distribution masks (MaskedDistribution) exempt entries;
+    a mask that cannot be aligned with the support check makes the check conservative."""
+    m = site["mask"]
+    if m is False:
+        return True
+    eff = m if isinstance(m, Tensor) else True
+    d = site["fn"]
+    while d is not None:
+        if type(d).__name__ == "MaskedDistribution":
+            dm = d.__dict__.get("_mask")
+            if dm is False:
+                return True
+            if isinstance(dm, Tensor):
+                eff = dm if eff is True else eff & dm
+        d = d.__dict__.get("base_dist")
+    if not _all_params_valid(site["fn"]):
+        return False
+    inside = site["fn"].support.check(site["value"])
+    if eff is True:
+        return bool(inside.all())
+    try:
+        return not bool(((~inside) & eff).any())
+    except RuntimeError:  # shapes do not align: require the whole value inside the support
+        return bool(inside.all())
+
+
 def _all_params_valid(fn) -> bool:
     """Every explicitly set parameter of every distribution in the tree satisfies its constraint
     (one state: the result is reduced to a single bool, so no shape alignment is involved)."""
@@ -342,7 +370,7 @@ class PyroModelPath:
                 return self.model(*a, **k)
         return wrapped
 
-    def _run(self, u: Tensor, batched: bool, validate: bool = True):
+    def _run(self, u: Tensor, batched: bool, validate: bool = True, score: bool = True):
         """Trace the model with every latent set to T(u); returns (trace, summed log|det J|).
         With ``validate`` Pyro's distribution validation is on (it raises ValueError for an
         invalid parameter or a value outside the support)."""
@@ -358,7 +386,8 @@ class PyroModelPath:
             missing = {n for n in self.names if n not in tr.nodes}
             if missing:
                 raise PyroModelError(f"latent sites {sorted(missing)} did not appear (dynamic structure)")
-            tr.compute_log_prob()
+            if score:
+                tr.compute_log_prob()
         return tr, h.ladj
 
     def _score(self, tr, ladj, N: Optional[int], u: Tensor):
@@ -379,26 +408,40 @@ class PyroModelPath:
         return lp, ll
 
     def _invalid_state(self, row: Tensor) -> tuple[Tensor, Tensor]:
-        """One state for which Pyro's validation raised: log-likelihood -inf. The log prior is
-        kept (evaluated without validation) when every latent value lies in its support and every
-        prior parameter is valid - always the case for exact prior draws - else it is -inf too
-        (also when the unvalidated re-run itself fails, e.g. a non-PD covariance). Results are
-        attached to ``row``'s autograd graph (zero gradient), so gradient explorers simply reject."""
+        """One state for which Pyro's validation raised (validation ignores masks). Re-run without
+        validation and check this single state:
+        - log prior: kept when every latent value lies in its support and every prior parameter is
+          valid (always the case for exact prior draws), else -inf;
+        - log-likelihood: -inf if a distribution constructor rejected a parameter (re-run with
+          validation on but without scoring); otherwise the sum over observed sites, -inf if an
+          UNMASKED observation lies outside its support (site masks from poutine.mask and
+          distribution masks both exempt entries: Pyro's value validation ignores masks).
+        If the unvalidated re-run itself fails (e.g. a non-PD covariance), both are -inf. Results
+        are attached to ``row``'s autograd graph (zero gradient), so gradient explorers reject."""
         self.n_invalid_states += 1
         ninf = torch.full((), float("-inf"), dtype=row.dtype, device=row.device)
-        lp = ninf
+        lp, ll = ninf, ninf
+        try:  # constructor-time checks only (no scoring): did an invalid parameter raise?
+            self._run(row, batched=False, validate=True, score=False)
+            bad_param = False
+        except ValueError as e:
+            if not _is_validation_error(e):
+                raise
+            bad_param = True
         try:
             tr, ladj = self._run(row, batched=False, validate=False)
             ok = all(bool(tr.nodes[n]["fn"].support.check(tr.nodes[n]["value"]).all())
                      and _all_params_valid(tr.nodes[n]["fn"]) for n in self.names)
-            if ok:
-                lp_ok, _ = self._score(tr, ladj, None, row[None])
-                if bool(torch.isfinite(lp_ok)):
-                    lp = lp_ok
+            lp_all, ll_all = self._score(tr, ladj, None, row[None])
+            if ok and bool(torch.isfinite(lp_all)):
+                lp = lp_all
+            if not bad_param and all(_observed_site_valid(s) for s in tr.nodes.values()
+                                     if _is_scored_observation(s)):
+                ll = ll_all
         except Exception:  # noqa: BLE001 - the state is invalid either way
             pass
         zero = (row * 0).sum() if row.requires_grad else 0.0
-        return lp + zero, ninf + zero
+        return lp + zero, ll + zero
 
     def _single(self, row: Tensor) -> tuple[Tensor, Tensor]:
         try:
