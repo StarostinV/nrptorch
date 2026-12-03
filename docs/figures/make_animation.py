@@ -134,8 +134,8 @@ levels = dens.max() * np.logspace(-3.5, -0.05, 8)
 order = np.argsort(-w_true)  # bars sorted by true weight
 start_mode = int(np.argmax(w_true))
 
-fig = plt.figure(figsize=(17, 7.4), facecolor="white")
-gs = fig.add_gridspec(2, 3, left=0.055, right=0.975, top=0.85, bottom=0.08, hspace=0.18, wspace=0.24,
+fig = plt.figure(figsize=(17, 6.8), facecolor="white")
+gs = fig.add_gridspec(2, 3, left=0.055, right=0.975, top=0.93, bottom=0.09, hspace=0.18, wspace=0.24,
                       height_ratios=[2.0, 1], width_ratios=[1.15, 1.15, 1])
 ax_s = [fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1])]
 ax_b = [fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])]
@@ -172,11 +172,7 @@ LINES = [("n", C_NRPT, "NRPT", "bold"), ("r", C_RPT, "reversible PT", "normal"),
          ("w", C_RWM, "no tempering", "normal")]
 lns = {k: ax_e.plot([], [], color=c, lw=2.5)[0] for k, c, _, _ in LINES}
 labs = {k: ax_e.text(0, 0, "", color=c, fontsize=13, fontweight=fw, va="center") for k, c, _, fw in LINES}
-fig.suptitle("Same temperatures, same local moves, same budget: only the swap schedule differs",
-             x=0.035, ha="left", fontsize=18, color=INK)
-fig.text(0.035, 0.905, f"Every chain starts in one mode of a four-mode mixture. {B} ladders x {K} temperatures; "
-         f"'no tempering' = {N} random-walk chains (same density evaluations per sweep).",
-         fontsize=13, color=MUTED)
+# no title or subtitle: the README caption carries the explanation
 
 
 def draw(f):
