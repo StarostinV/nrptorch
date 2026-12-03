@@ -63,6 +63,51 @@ statistics, including the run's layout (groups and ensembles).
 the estimates of one call over the same sweeps. `to_dict()` / `from_dict()`
 save the statistics with a checkpoint.
 
+## Which estimator? A benchmark with known answers
+
+![Log-evidence error by estimator and number of temperatures](../figures/fig_evidence.png)
+
+Targets with an analytic log Z:
+* conjugate Gaussians in D = 4, 16 and 64;
+* two datasets in one grouped run;
+* likelihoods with two and four separated modes;
+* a likelihood that is zero on part of the prior (truncation).
+
+For each target, K ∈ {8, 16, 32, 64} temperatures, 16 ladders, 2048 adaptive
+warmup sweeps and 4000 production sweeps, 20 seeds. Two explorers were used:
+random-walk moves (solid lines), and exact tempered draws on the Gaussian
+targets (dashed), which isolate the estimators' own error. All four estimators
+come from the same runs, so the comparison is paired. Script:
+[`benchmarks/evidence_benchmark.py`](https://github.com/StarostinV/nrptorch/blob/main/benchmarks/evidence_benchmark.py);
+records: `docs/results/evidence.jsonl`; figure and table:
+`python docs/figures/make_evidence_figure.py`.
+
+* **Stepping stone had the lowest or tied-lowest error in every cell.** Its
+  advantage is largest on coarse ladders. With exact draws at D = 4 and K = 8,
+  its RMSE was 0.011, against 2.2 for TI and 0.8 for corrected TI. It is also
+  the only estimator that stays finite when the likelihood is zero on part of
+  the prior.
+* **Corrected TI matched stepping stone from K = 32 on** (for example 0.0098
+  against 0.0102 at D = 16, K = 32, exact draws). On coarse ladders it
+  over-corrects badly: +46 nats at D = 16 and K = 8 with exact draws.
+* **Plain TI was biased on every target and ladder tested.** Its bias at
+  K = 64 was still 0.26 nats at D = 64 with exact draws, and its ±2·MCSE intervals almost never
+  covered the truth: the error is quadrature bias, not noise.
+* **The reported uncertainty is honest when the ladder is adequate.** Where
+  stepping stone was accurate (K ≥ 16 for D ≤ 16; K = 64 for D = 64, or K ≥ 32
+  with exact draws), its
+  ±2·MCSE intervals covered the truth in 85–100% of the runs.
+* **A ladder that is far too coarse fails for every estimator**: D = 16 at
+  K = 8, and D = 64 at K ≤ 16. Forward stepping stone then lands low and reverse
+  stepping stone high (at D = 64 and K = 16 with random-walk moves, −58 and
+  +33 nats on average). The forward/reverse gap therefore flags these runs, and
+  `nrptorch.sample` warns.
+
+The library therefore reports stepping stone as `log_z`. Corrected TI serves
+as an independent cross-check on fine ladders. A large disagreement between
+the two, or between forward and reverse stepping stone, means more
+temperatures are needed.
+
 ## Reading the estimates
 
 * **Forward against reverse stepping stone.** For independent draws, the
