@@ -89,6 +89,7 @@ def run_arm(cfg: dict, t: T.Target, device, dtype):
             predicted_rt=d.get("predicted_round_trip_rate"),
             edge_rej_min=float(np.nanmin(d["edge_rejection"].numpy())),
             edge_rej_max=float(np.nanmax(d["edge_rejection"].numpy())),
+            edge_rejection=_rnd(d["edge_rejection"]),
             local_acc_per_slot=_rnd(d["local_accept_rate"][1:]),
             nonfinite_sample=d["nonfinite_local"] + d["nonfinite_exchange"] + d["nonfinite_reference"],
             nonfinite_warmup=sum(winfo["cumulative"][k] for k in
@@ -125,19 +126,28 @@ def run_arm(cfg: dict, t: T.Target, device, dtype):
     return res, t1 - t0, t2 - t1, evals, extra
 
 
+WALKER_FIELDS = ("rhat_max", "ess_bulk_min", "ess_tail_min", "ess_mean_min", "n_invalid_coords", "gmm_tv_se",
+                 "gmm_frac_chains_all")
+
+
 def unit_metrics(res, t: T.Target) -> dict:
-    """R-hat/ESS over independent ensembles and the unit-bootstrap SE of the weight error."""
-    units = res.independent_units().detach().double().cpu()  # (S, E, D)
+    """Diagnostics over independent ensembles (ensemble-mean traces): R-hat, bulk/tail/mean ESS,
+    their validity count, and the unit-bootstrap SE of the weight error. NaN-propagating, as
+    metrics(): an undefined coordinate makes the minimum/maximum NaN."""
+    units = res.independent_units().detach().cpu().double()  # (S, E, D)
     S, E, D = units.shape
     out = dict(n_units=E)
     dims = list(range(min(D, R.MAX_COORDS)))
-    if E > 1:
-        out["rhat_max"] = float(max(dg.rhat(units[:, :, i].numpy()) for i in dims))
-    else:
-        out["rhat_max"] = None
-    out["ess_bulk_min"] = float(min(dg.ess_bulk(units[:, :, i].numpy()) for i in dims))
+    eb = np.array([dg.ess_bulk(units[:, :, i].numpy()) for i in dims])
+    et = np.array([dg.ess_tail(units[:, :, i].numpy()) for i in dims])
+    em = np.array([dg.ess_mean(units[:, :, i].numpy()) for i in dims])
+    rh = np.array([dg.rhat(units[:, :, i].numpy()) for i in dims]) if E > 1 else None
+    out.update(ess_bulk_min=float(np.min(eb)), ess_tail_min=float(np.min(et)), ess_mean_min=float(np.min(em)),
+               rhat_max=float(np.max(rh)) if rh is not None else None)
+    ok = np.isfinite(eb) & np.isfinite(et) & np.isfinite(em) & (np.isfinite(rh) if rh is not None else True)
+    out["n_invalid_coords"] = int((~ok).sum())
     if t.responsibilities is not None:
-        x = res.samples.detach().double().cpu()
+        x = res.samples.detach().cpu().double()
         Sx, C, _ = x.shape
         M = t.truth["weights"].numel()
         r = torch.cat([t.responsibilities(c) for c in x.reshape(-1, D).split(65536)]).view(Sx, C, M)
@@ -154,18 +164,19 @@ def run_one(cfg: dict, device, dtype) -> dict:
     if dev.type == "cuda":
         torch.cuda.reset_peak_memory_stats(dev)
     res, tw, ts, eps, extra = run_arm(cfg, t, device, dtype)
-    m = R.metrics(res.samples, t)
+    m = R.metrics(res.samples.cpu(), t)  # CPU copy first: no float64 duplicate on the GPU
     if extra["ensemble_size"] is not None:
-        u = unit_metrics(res, t)
-        for k in ("rhat_max", "ess_bulk_min", "gmm_tv_se"):
+        # walkers of one ensemble are dependent: keep walker-level values only under *_walkers
+        for k in WALKER_FIELDS:
             if k in m:
-                m[k + "_walkers"] = m[k]
-        m.update(u)
+                m[k + "_walkers"] = m.pop(k)
+        m.update(unit_metrics(res, t))
     rec = dict(cfg, D=t.D, family=t.family, device=str(device), dtype=str(dtype), t_warmup=tw, t_sample=ts,
-               evals_per_sweep=eps, evals_total=eps * (cfg["warmup"] + cfg["n"]),
+               evals_per_sweep=eps, evals_total=eps * (1 + cfg["warmup"] + cfg["n"]),  # incl. initialization
                peak_mem_mb=(torch.cuda.max_memory_allocated(dev) / 2 ** 20 if dev.type == "cuda" else None),
                **m, **extra)
     rec["ess_bulk_per_Meval"] = m["ess_bulk_min"] / (eps * cfg["n"] / 1e6)
+    rec["config"] = dict(cfg)  # canonical run identity (metrics add fields such as C to the record)
     return rec
 
 
@@ -193,10 +204,34 @@ def smoke_suite():
 SUITES = {"ensemble_gmm": ensemble_gmm_suite, "smoke": smoke_suite}
 
 
-def key(c, prov, device, dtype):
-    return (c["suite"], c["target"], c["method"], c["explorer"], c.get("K"), c.get("B"), c.get("C"), c.get("W"),
-            c["warmup"], c["n"], c["thin"], c["seed"], c["init"], str(device), str(dtype), prov["commit"],
-            prov["hardware"])
+CONFIG_FIELDS = ("suite", "target", "method", "explorer", "K", "B", "C", "W", "warmup", "n", "thin", "seed", "init")
+
+
+def key(cfg, prov, device, dtype):
+    """Run identity: the queued configuration (never metric fields) plus device, dtype, code and
+    runtime versions."""
+    return (tuple(cfg.get(f) for f in CONFIG_FIELDS) + (str(device), str(dtype))
+            + tuple(prov.get(f) for f in ("commit", "hardware", "torch", "cuda")))
+
+
+def load_done(out: Path) -> set:
+    """Keys of finished clean runs. A truncated last line (interrupted write) is moved to
+    <out>.partial and removed; a malformed line anywhere else is an error."""
+    lines = out.read_text().splitlines(keepends=True)
+    done = set()
+    for i, line in enumerate(lines):
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            if i != len(lines) - 1:
+                raise RuntimeError(f"{out}: malformed record on line {i + 1} (not the last line)")
+            out.with_suffix(out.suffix + ".partial").write_text(line)
+            out.write_text("".join(lines[:-1]))
+            print(f"removed a truncated last record (saved to {out}.partial)", flush=True)
+            break
+        if r.get("status") == "ok" and not r.get("dirty", True) and "config" in r:
+            done.add(key(r["config"], r, r["device"], r["dtype"]))
+    return done
 
 
 def main():
@@ -210,13 +245,10 @@ def main():
     cfgs = list(SUITES[args.suite]())
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    prov = R.provenance(args.device)
-    done = set()
-    if out.exists() and not prov["dirty"]:
-        for line in out.read_text().splitlines():
-            r = json.loads(line)
-            if r.get("status") == "ok" and not r.get("dirty", True):
-                done.add(key(r, r, r["device"], r["dtype"]))
+    import nrptorch
+    prov = dict(R.provenance(args.device), nrptorch_file=nrptorch.__file__)
+    print(f"nrptorch imported from {nrptorch.__file__}; commit {prov['commit']} dirty={prov['dirty']}", flush=True)
+    done = load_done(out) if out.exists() and not prov["dirty"] else set()
     if prov["dirty"] and args.suite != "smoke":
         print("WARNING: src/ or benchmarks/ has uncommitted changes", flush=True)
     for i, c in enumerate(cfgs):
@@ -227,7 +259,8 @@ def main():
             rec = run_one(c, args.device, dtype)
             rec["status"] = "ok"
         except Exception as e:  # record failures instead of dropping them
-            rec = dict(c, status="error", error=f"{type(e).__name__}: {e}", device=args.device, dtype=str(dtype))
+            rec = dict(c, status="error", error=f"{type(e).__name__}: {e}", device=args.device, dtype=str(dtype),
+                       config=dict(c))
         rec.update(prov)
         with out.open("a") as f:
             f.write(json.dumps(rec, default=float) + "\n")
