@@ -54,9 +54,17 @@ The existing no-grad orchestration stays: only the explorer enables grad, locall
 detached copy of x, and returns detached tensors (no graph across sweeps; the M1 test
 for graph retention is extended to the gradient explorers).
 
-Hard constraints (XRR contrast gate, log q = -inf): a MALA proposal or leapfrog position
-in the -inf region is rejected (correct; possibly wasteful near the wall). Gradients at
-such points are not used.
+Hard constraints are removed by reparametrization, not handled as walls (user, 3 Dec 2026).
+Box constraints: z = logit(u). The XRR adjacent-SLD contrast |rho_k - rho_{k+1}| >= D makes
+the feasible set disconnected, so no continuous bijection onto R^n exists; the gap-skipping
+bijection (benchmarks/xrr.py, sld_param="gap") maps w_{k+1} in (0,1) onto the two feasible
+intervals laid end to end, with prior density prod_k L_k(rho_k) in w (its Jacobian) — exact,
+no zero-density region, one jump of the likelihood where rho_{k+1} switches sides of rho_k.
+Gradient kernels lose acceptance only for steps crossing that surface; crossings between
+the sides are what swaps and exact reference refreshes provide (an explicit side-flip MH
+move is a later option). Rejected alternatives: a soft penalty (changes the prior and breaks
+the NPE comparison); reflective "billiards" HMC (curved boundaries in logit coordinates).
+All methods in the gradient-explorer study use the same parametrization.
 
 ## 6. Cost accounting
 

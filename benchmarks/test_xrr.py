@@ -326,3 +326,103 @@ def test_batched_de_move_targets_gaussian():
     x = torch.stack(keep)
     assert (x.mean((0, 2)) - mus).abs().max() < 0.15 * sds.max()
     assert ((x.var(dim=(0, 2)) / sds[:, None] ** 2) - 1).abs().max() < 0.15
+
+
+# ------------------------------------------------------- gap-skipping parametrization
+@pytest.mark.parametrize("K", [2, 4])
+def test_gap_map_is_a_bijection_with_the_right_jacobian(K):
+    d = X.simulate_curves(K, 2, seed=110 + K) if K != 4 else X.load_npe_testset(2)
+    pr = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=F64, sld_param="gap")
+    g = torch.Generator().manual_seed(K)
+    w = 0.02 + 0.96 * torch.rand(500, K, generator=g, dtype=F64)
+    rho, logL = pr.gap_forward(w)
+    # always feasible, and the inverse recovers w
+    assert (rho.diff(dim=1).abs() >= X.P.D_RHO_MIN - 1e-12).all()
+    assert ((rho >= 6 - 1e-12) & (rho <= 16 + 1e-12)).all()
+    torch.testing.assert_close(pr.gap_inverse(rho), w, rtol=0, atol=1e-12)
+    # log|det d rho / d w| = log(span) + sum_k log L_k (triangular map), checked by autograd
+    for i in range(5):
+        J = torch.autograd.functional.jacobian(lambda v: pr.gap_forward(v[None])[0][0], w[i])
+        torch.testing.assert_close(torch.linalg.slogdet(J)[1], math.log(10.0) + logL[i], rtol=0, atol=1e-10)
+    # feasible u round-trips through the sampler coordinates
+    u = torch.as_tensor(X.P.sample_unit(K, 300, np.random.default_rng(K))[:, :pr.NS])
+    torch.testing.assert_close(pr.z_to_u(pr.u_to_z(u)), u, rtol=0, atol=1e-9)
+
+
+@pytest.mark.parametrize("K", [2, 4])
+def test_gap_reference_is_the_prior_and_has_no_wall(K):
+    d = X.simulate_curves(K, 2, seed=120 + K) if K != 4 else X.load_npe_testset(2)
+    pr = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=F64, sld_param="gap")
+    g = torch.Generator().manual_seed(1)
+    z = pr.sample_reference(40000, generator=g, device="cpu", dtype=F64)
+    u = pr.z_to_u(z).numpy()
+    ref = X.P.sample_unit(K, 40000, np.random.default_rng(2))[:, :pr.NS]
+    from scipy.stats import ks_2samp
+    for j in range(pr.NS):
+        assert ks_2samp(u[:, j], ref[:, j]).pvalue > 1e-3, j
+    # no zero-density region: finite for arbitrary (also extreme) z
+    zz = torch.randn(2000, pr.NS, generator=g, dtype=F64) * 6
+    assert torch.isfinite(pr.log_reference(zz)).all()
+    # the density in w-coordinates is prod L_k / Z: check E_w-uniform[...] consistency by
+    # importance weights: draws from the prior mapped to w have density ratio ~ prod L_k
+    w_draws = torch.sigmoid(z[:, K:2 * K])
+    logL = pr.gap_forward(w_draws)[1]
+    w_unif = torch.rand(40000, K, generator=g, dtype=F64)
+    logL_u = pr.gap_forward(w_unif)[1]
+    # E_prior[f(w)] = E_unif[f(w) L(w)] / E_unif[L(w)] for f = w_k
+    wt = torch.exp(logL_u - logL_u.max())
+    est = (w_unif * wt[:, None]).sum(0) / wt.sum()
+    torch.testing.assert_close(est, w_draws.mean(0), rtol=0, atol=0.01)
+    del logL
+
+
+@pytest.mark.parametrize("K", [2, 4])
+def test_gap_likelihood_equals_cube_likelihood(K):
+    d = X.simulate_curves(K, 3, seed=130 + K) if K != 4 else X.load_npe_testset(3)
+    cube = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=F64)
+    gap = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=F64, sld_param="gap")
+    g = torch.Generator().manual_seed(3)
+    zg = gap.sample_reference(300, generator=g, device="cpu", dtype=F64)
+    zc = cube.u_to_z(gap.z_to_u(zg))
+    grp = torch.arange(3).repeat_interleave(100)
+    torch.testing.assert_close(gap.log_likelihood(zg, grp), cube.log_likelihood(zc, grp), rtol=1e-12, atol=1e-8)
+
+
+def test_gap_short_nrpt_run():
+    from nrptorch import NRPT, RandomWalkMH
+    d = X.load_npe_testset(2)
+    pr = X.XRRProblem(4, d["q"], d["y"], d["s"], device="cpu", dtype=F64, sld_param="gap")
+    s = NRPT(pr.path(), RandomWalkMH(0.3), n_temperatures=6, n_ladders=4, n_groups=2, dtype=F64, seed=0)
+    st, _ = s.warmup(s.initialize(), 150, adapt_schedule=True, adapt_local=True)
+    res = s.sample(st, 50)
+    assert torch.isfinite(res.state.log_q).all() and res.diagnostics["nonfinite_local"] == 0
+
+
+@pytest.mark.parametrize("sld_param", ["cube", "gap"])
+def test_reference_density_matches_reference_sampler(sld_param):
+    """Random-walk Metropolis on log_reference started from exact sample_reference draws must
+    leave the distribution unchanged (fails if log_reference misses the gap Jacobian)."""
+    from nrptorch.explorers import rwm_kernel
+    from scipy.stats import ks_2samp
+    K = 4
+    d = X.load_npe_testset(1)
+    pr = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=F64, sld_param=sld_param)
+
+    class _Ref:  # target = the reference itself
+        def components(self, x, group=None):
+            return pr.log_reference(x), torch.zeros(len(x), dtype=F64)
+
+        def tempered(self, lq, sc, beta):
+            return lq
+    g = torch.Generator().manual_seed(5)
+    N = 20000
+    x = pr.sample_reference(N, generator=g, device="cpu", dtype=F64)
+    lq = pr.log_reference(x)
+    one, zero, pd = torch.ones(N, dtype=F64), torch.zeros(N, dtype=F64), torch.ones(N, pr.NS, dtype=F64)
+    for _ in range(300):
+        z = torch.randn(N, pr.NS, generator=g, dtype=F64)
+        lu = torch.log(torch.rand(N, generator=g, dtype=F64))
+        x, lq, _, _, _ = rwm_kernel(_Ref(), x, lq, zero, one, torch.full((N,), 0.8, dtype=F64), pd, z, lu)
+    fresh = pr.sample_reference(N, generator=g, device="cpu", dtype=F64)
+    p = min(ks_2samp(x[:, j].numpy(), fresh[:, j].numpy()).pvalue for j in range(pr.NS))
+    assert p > 1e-4, p

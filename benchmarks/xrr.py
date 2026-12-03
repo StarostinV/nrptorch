@@ -104,9 +104,16 @@ class XRRProblem:
     """G curves sharing one grid q (N,), each with its own y (N,) and noise s."""
 
     def __init__(self, K: int, q, y, s, device="cuda", dtype=torch.float32, kernel="parratt",
-                 kernel_dtype=torch.float64, chunk=8192):
+                 kernel_dtype=torch.float64, chunk=8192, sld_param="cube"):
+        """sld_param: 'cube' = z = logit(u) of layercount's unit cube, with log q = -inf where
+        the adjacent-SLD contrast constraint fails (a hard wall); 'gap' = the gap-skipping
+        bijection (see gap_forward), which maps an unconstrained z onto the feasible set
+        exactly, with no zero-density region (agreed with the user, 3 Dec 2026)."""
         if kernel not in ("parratt", "abeles"):
             raise ValueError("kernel must be 'parratt' or 'abeles' (panpe)")
+        if sld_param not in ("cube", "gap"):
+            raise ValueError("sld_param must be 'cube' or 'gap'")
+        self.sld_param = sld_param
         self.kernel = kernel
         self.K = K
         self.NS = n_struct(K)
@@ -133,6 +140,63 @@ class XRRProblem:
         self._log_norm = -self.N * torch.log(s64) - 0.5 * self.N * math.log(2 * math.pi)
 
     # ---------------------------------------------------------------- prior
+    def gap_forward(self, w: torch.Tensor):
+        """Gap-skipping bijection for the SLD block, float64.
+
+        w (N,K) in (0,1): w_1 = (rho_1 - lo)/span; for k >= 1, given rho_k the feasible values
+        of rho_{k+1} are [lo, rho_k - D] U [rho_k + D, hi], of lengths a = max(0, rho_k - D - lo)
+        and b = max(0, hi - rho_k - D), L_k = a + b (>= span - 2D > 0); with x = w_{k+1} L_k,
+            rho_{k+1} = lo + x            if x < a
+            rho_{k+1} = rho_k + D + x - a otherwise.
+        The uniform prior on the feasible set has density prod_k L_k(rho_k) / Z in w
+        (the Jacobian of the map; Z = c_K span^(K-1) is a constant). Returns
+        (rho (N,K), sum_k log L_k (N,))."""
+        lo, span = self._rho
+        hi, Dl = lo + span, P.D_RHO_MIN
+        rho = [lo + span * w[:, 0]]
+        logL = torch.zeros(w.shape[0], dtype=w.dtype, device=w.device)
+        for k in range(1, self.K):
+            r = rho[-1]
+            a = (r - Dl - lo).clamp(min=0)
+            b = (hi - r - Dl).clamp(min=0)
+            L = a + b
+            x = w[:, k] * L
+            rho.append(torch.where(x < a, lo + x, r + Dl + (x - a)))
+            logL = logL + torch.log(L)
+        return torch.stack(rho, 1), logL
+
+    def gap_inverse(self, rho: torch.Tensor) -> torch.Tensor:
+        """Inverse of gap_forward on the feasible set (float64): rho (N,K) -> w (N,K)."""
+        lo, span = self._rho
+        hi, Dl = lo + span, P.D_RHO_MIN
+        w = [(rho[:, 0] - lo) / span]
+        for k in range(1, self.K):
+            r, v = rho[:, k - 1], rho[:, k]
+            a = (r - Dl - lo).clamp(min=0)
+            b = (hi - r - Dl).clamp(min=0)
+            x = torch.where(v < r, v - lo, a + (v - r - Dl))
+            w.append(x / (a + b))
+        return torch.stack(w, 1)
+
+    def z_to_u(self, z: torch.Tensor) -> torch.Tensor:
+        """Sampler coordinates -> layercount unit cube u (float64)."""
+        u = torch.sigmoid(z.double())
+        if self.sld_param == "gap":
+            sl = slice(self.K, 2 * self.K)
+            rho, _ = self.gap_forward(u[:, sl])
+            u = u.clone()
+            u[:, sl] = (rho - self._rho[0]) / self._rho[1]
+        return u
+
+    def u_to_z(self, u: torch.Tensor) -> torch.Tensor:
+        """layercount unit cube u (feasible) -> sampler coordinates (float64)."""
+        u = u.double().clone()
+        if self.sld_param == "gap":
+            sl = slice(self.K, 2 * self.K)
+            u[:, sl] = self.gap_inverse(self._rho[0] + self._rho[1] * u[:, sl])
+        u = u.clamp(1e-12, 1 - 1e-12)
+        return torch.logit(u)
+
     def _contrast_ok(self, u_rho: torch.Tensor) -> torch.Tensor:
         if self.K == 1:
             return torch.ones(u_rho.shape[0], dtype=torch.bool, device=u_rho.device)
@@ -140,11 +204,16 @@ class XRRProblem:
         return (torch.diff(rho, dim=1).abs() >= P.D_RHO_MIN).all(1)
 
     def log_reference(self, z: torch.Tensor) -> torch.Tensor:
+        """log prior density in sampler coordinates, up to the constant -log Z (cube: Z = c_K;
+        gap: Z = c_K span^(K-1)), which does not affect sampling."""
         z64 = z.double()
         # standard logistic log density, stable: -z - 2 softplus(-z)
         lp = (-z64 - 2 * torch.nn.functional.softplus(-z64)).sum(-1)
         u_rho = torch.sigmoid(z64[:, self.K:2 * self.K])
-        lp = torch.where(self._contrast_ok(u_rho), lp, torch.full_like(lp, float("-inf")))
+        if self.sld_param == "gap":
+            lp = lp + self.gap_forward(u_rho)[1]  # Jacobian of the gap map; no infeasible region
+        else:
+            lp = torch.where(self._contrast_ok(u_rho), lp, torch.full_like(lp, float("-inf")))
         return lp.to(z.dtype)
 
     def sample_reference(self, n: int, *, generator, device, dtype) -> torch.Tensor:
@@ -165,8 +234,7 @@ class XRRProblem:
         # finite-precision note: u is clamped to [1e-12, 1 - 1e-12] (|z| <= 27.6), and the
         # contrast is checked in float64 before the cast to dtype; a draw within one float32
         # ulp of the contrast boundary can flip (not observed in 2e6 draws, codex review).
-        u = u.clamp(1e-12, 1 - 1e-12)
-        return torch.logit(u).to(dtype)
+        return self.u_to_z(u).to(dtype)
 
     # ----------------------------------------------------------- likelihood
     def curves(self, z: torch.Tensor, kernel_dtype=None) -> torch.Tensor:
@@ -175,7 +243,7 @@ class XRRProblem:
         kd = kernel_dtype or self.kernel_dtype
         if z.shape[0] > self.chunk:
             return torch.cat([self.curves(c, kd) for c in z.split(self.chunk)])
-        u = torch.sigmoid(z.double())
+        u = self.z_to_u(z)
         full = torch.cat([u, torch.full((u.shape[0], self.DIM - self.NS), 0.5,
                                         dtype=u.dtype, device=u.device)], 1)
         p = {k: v.to(kd) for k, v in FG.transform_t(full, self.K).items()}
