@@ -5,18 +5,19 @@ pairs vs a random parity each sweep, independently per ladder): same 32 temperat
 same adaptive warmup, same local random-walk moves, same budget. Untempered random-walk
 Metropolis (256 chains = the same density evaluations per sweep) is shown as a line.
 Every chain and every temperature slot starts inside the same single mode, the largest
-of four. Target: benchmarks.targets.gmm(D=2, M=4, sep=10, seed=2007) - the benchmark's
+of four, at frame 0: each method is first tuned in a separate pilot run (adaptive warmup:
+ladder, step sizes, preconditioner), then restarted from that single mode with the tuned
+settings frozen, so the animation shows the whole run from the common start. Target: benchmarks.targets.gmm(D=2, M=4, sep=10, seed=2007) - the benchmark's
 mixture family (random full covariances, unequal weights, modes >= 10 Mahalanobis units
 apart); this seed was picked for a roughly square layout among the draws with aspect
 > 0.6, and all three such draws checked show the same gap.
 
 Panels: draws on the true density (NRPT | RPT); estimated vs true mode weights as bars
 under each; error of the weights (total variation) against sweeps for all three methods.
-Seed check (4 sampler seeds, 600 sweeps after a 600-sweep warmup), TV median [range]:
-layout seed 2007: NRPT 0.039 [0.035, 0.044], RPT 0.258 [0.156, 0.350];
-seeds 2003 / 2005: NRPT 0.032 / 0.091, RPT 0.170 / 0.461. On the benchmark's own
-gmm_d2_m4_s10 the same setting gives 0.047 vs 0.275; with 16 temperatures or closer
-modes (sep 6) the gap at this run length is small.
+Seed check (4 seeds for pilot and run, 1200 sweeps from the common start), TV median [range]:
+NRPT 0.09 [0.057, 0.108], RPT 0.34 [0.31, 0.38], untempered RWM 0.55 (never leaves the start
+mode). At 600 sweeps: NRPT 0.16 [0.13, 0.18], RPT 0.47 [0.43, 0.51]. (Earlier versions animated
+only the 600 sweeps after warmup, by which time NRPT had already spread over the modes.)
 Weights are estimated as the running mean of the exact responsibilities r_m(x), so
 that E_p[r_m] = w_m.
 
@@ -44,7 +45,7 @@ import targets as T  # noqa: E402
 from nrptorch import NRPT, DiagNormalReference, GeometricPath, RandomWalkMH  # noqa: E402
 from nrptorch.explorers import rwm_kernel  # noqa: E402
 
-N_FRAMES, SPF, FPS = 100, 6, 12           # 600 sweeps shown
+N_FRAMES, SPF, FPS = 150, 8, 12           # 1200 sweeps shown
 WARM, K, B, KEEP = 600, 32, 8, 2000       # warmup sweeps (all methods), temperatures, ladders, dots kept
 F64 = torch.float64
 # validated palette slots 1-3; untempered RWM only appears as a line
@@ -60,11 +61,16 @@ path = GeometricPath(ref.log_prob, ref.sample, log_target=t.log_prob)
 
 
 def run_pt(exchange):
-    """Every slot of every ladder starts in the largest mode; returns cold draws (n_sw, B, 2)."""
+    """Tune in a pilot run, then restart: every slot of every ladder starts in the largest mode
+    at frame 0 with the pilot's frozen ladder, step sizes and preconditioner.
+    Returns cold draws (n_sw, B, 2)."""
     g = torch.Generator().manual_seed(7)
-    s = NRPT(path, RandomWalkMH(0.5), n_temperatures=K, n_ladders=B, exchange=exchange, dtype=F64, seed=0)
+    pilot = NRPT(path, RandomWalkMH(0.5), n_temperatures=K, n_ladders=B, exchange=exchange, dtype=F64, seed=0)
+    tuned, _ = pilot.warmup(pilot.initialize(t.start_sample(B * K, g).view(B, K, 2)), WARM,
+                            adapt_schedule=True, adapt_local=True)
+    s = NRPT(path, RandomWalkMH(0.5), betas=tuned.betas, n_ladders=B, exchange=exchange, dtype=F64, seed=1)
     st = s.initialize(t.start_sample(B * K, g).view(B, K, 2))
-    st, _ = s.warmup(st, WARM, adapt_schedule=True, adapt_local=True)
+    st = st.replace(step_size=tuned.step_size.clone(), precond_diag=tuned.precond_diag.clone())
     cold = np.zeros((n_sw, B, 2))
     for i in range(n_sw):
         st = s.sweep(st)
@@ -104,6 +110,8 @@ ls = np.log(0.5)
 for i in range(WARM):  # Robbins-Monro on the log step towards 0.234 acceptance
     x, lq, a = rwm_step(x, lq, np.exp(ls))
     ls += (a - 0.234) / (i + 1) ** 0.6
+x = t.start_sample(N, gen)  # restart in the largest mode with the tuned step (as for PT)
+lq = t.log_prob(x)
 rw = np.zeros((n_sw, N, 2))
 for i in range(n_sw):
     x, lq, _ = rwm_step(x, lq, np.exp(ls))
@@ -193,7 +201,7 @@ def draw(f):
 
 
 ax_e.set_xlim(0, n_sw * 1.55)  # room for the end labels
-ax_e.set_xticks(np.arange(0, n_sw + 1, 200))
+ax_e.set_xticks(np.arange(0, n_sw + 1, 400))
 anim = FuncAnimation(fig, draw, frames=N_FRAMES, blit=False)
 draw(N_FRAMES - 1)
 fig.savefig(os.path.join(HERE, "nrpt_gmm2d_still.png"), dpi=150)

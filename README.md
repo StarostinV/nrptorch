@@ -10,11 +10,12 @@ a run should not be trusted.
 
 *Nonreversible and reversible parallel tempering differ only in the swap schedule
 (alternating even/odd pairs vs a random parity each sweep): same 32 temperatures,
-same adaptation, same local moves, same budget, and every chain starts in one mode of
-a four-mode mixture. Bars: estimated weights (outlines: true weights). Right: error of
-the weights over sweeps; "no tempering" is 256 random-walk chains with the same
-density evaluations. Over 4 seeds of this setting the error after 600 sweeps is 0.039
-[0.035, 0.044] for NRPT and 0.26 [0.16, 0.35] for reversible PT (script:
+same tuning (a separate pilot run), same local moves, same budget. The animation shows
+the whole run: at sweep 0 every chain sits in one mode of a four-mode mixture. Bars:
+estimated weights (outlines: true weights). Right: error of the weights over sweeps;
+"no tempering" is 256 random-walk chains with the same density evaluations. Over 4
+seeds the error after 1,200 sweeps is 0.09 [0.057, 0.108] for NRPT and 0.34
+[0.31, 0.38] for reversible PT (script:
 [`docs/figures/make_animation.py`](docs/figures/make_animation.py)).*
 
 Design: [`docs/SPEC.md`](docs/SPEC.md), [`docs/XRR_BENCHMARK_DESIGN.md`](docs/XRR_BENCHMARK_DESIGN.md), [`docs/EXPLORERS_DESIGN.md`](docs/EXPLORERS_DESIGN.md).
