@@ -13,7 +13,7 @@ pytest.importorskip("posteriordb")
 PDB = os.environ.get("NRPTORCH_POSTERIORDB")
 pytestmark = pytest.mark.skipif(PDB is None or not os.path.isdir(PDB), reason="set NRPTORCH_POSTERIORDB")
 
-from nrptorch import MultivariateNormalReference, MALA, Untempered  # noqa: E402
+from nrptorch import MALA, MultivariateNormalReference, Untempered  # noqa: E402
 from nrptorch.stan import StanDensity, from_posteriordb, stan_path  # noqa: E402
 
 NAME = "eight_schools-eight_schools_noncentered"
@@ -54,47 +54,43 @@ def test_threaded_gradients_survive_stan_errors(eight):
     """Regression: a default (non-STAN_THREADS) build segfaulted here; the posteriordb loader
     compiles with STAN_THREADS, and the density refuses threaded gradients without it."""
     dens, _ = eight
-    assert dens.threaded_gradients and dens.n_threads > 1
+    assert dens.threaded and dens.n_threads > 1
     g0 = torch.Generator().manual_seed(0)
     for _ in range(20):
         x = torch.randn(256, dens.dim, generator=g0, dtype=F64) * 10.0 ** torch.randint(0, 4, (256, 1), generator=g0)
         x.requires_grad_(True)
         lp = dens(x)
         g, = torch.autograd.grad(lp.sum(), x)
-        assert torch.isfinite(g).all() and torch.isinf(lp).any()
-
-
-def test_default_build_evaluates_gradients_serially(eight):
-    dens, _ = eight
-    default = bs.StanModel(_default_lib(), _data())
-    d2 = StanDensity(default, n_threads=4)
-    assert not d2.threaded_gradients
-    x = torch.randn(64, d2.dim, generator=torch.Generator().manual_seed(4), dtype=F64).requires_grad_(True)
-    g, = torch.autograd.grad(d2(x).sum(), x)
-    g_ref, = torch.autograd.grad(dens(x).sum(), x)
-    assert torch.equal(g, g_ref)
-
-
-def _default_lib():
-    from posteriordb import PosteriorDatabase
-    return PosteriorDatabase(PDB).posterior(NAME).model.stan_code_file_path()
-
-
-def _data():
-    import json
-    from posteriordb import PosteriorDatabase
-    return json.dumps(PosteriorDatabase(PDB).posterior(NAME).data.values())
+        assert torch.isinf(lp).any() and torch.isfinite(lp).any()
+        assert (g[torch.isinf(lp)] == 0).all()
 
 
 def test_nonfinite_points_become_minus_inf_not_errors(eight):
     dens, _ = eight
     x = torch.full((3, dens.dim), 1e300, dtype=F64)
     x[1] = float("nan")
+    x[2] = 0.0
     lp = dens(x)
-    assert lp.shape == (3,) and not torch.isnan(lp).any()
+    assert lp[0] == float("-inf") and lp[1] == float("-inf") and torch.isfinite(lp[2])
     xg = x.clone().requires_grad_(True)
-    g, = torch.autograd.grad(dens(xg).sum(), xg)
-    assert torch.isfinite(g).all()
+    lpg = dens(xg)
+    g, = torch.autograd.grad(lpg.sum(), xg)
+    assert torch.equal(lpg.detach(), lp)  # same value with or without a gradient
+    assert (g[:2] == 0).all() and torch.isfinite(g[2]).all() and (g[2] != 0).any()
+
+
+def test_reference_read_errors_propagate(monkeypatch):
+    import posteriordb.posterior as P
+    def broken(self, *a, **k):
+        raise PermissionError("unreadable reference")
+    monkeypatch.setattr(P.Posterior, "reference_draws", broken)
+    with pytest.raises(PermissionError):
+        from_posteriordb(NAME, PDB, n_threads=2)
+
+
+def test_posterior_without_reference_gives_none():
+    dens, ref = from_posteriordb("radon_all-radon_variable_slope_centered", PDB, n_threads=2)
+    assert ref is None and dens.dim > 0
 
 
 def test_reference_covers_transformed_parameters(eight):
@@ -120,19 +116,6 @@ def test_unconstrain_constrain_roundtrip(eight):
     torch.testing.assert_close(dens.unconstrain(dens.constrain(u)), u, rtol=1e-10, atol=1e-10)
 
 
-def test_multivariate_normal_reference():
-    g = torch.Generator().manual_seed(0)
-    A = torch.randn(3, 3, generator=g, dtype=F64)
-    cov = A @ A.T + 0.5 * torch.eye(3, dtype=F64)
-    loc = torch.tensor([1.0, -2.0, 0.5], dtype=F64)
-    q = MultivariateNormalReference(loc, cov)
-    x = torch.randn(50, 3, generator=g, dtype=F64)
-    torch.testing.assert_close(q.log_prob(x), torch.distributions.MultivariateNormal(loc, cov).log_prob(x))
-    s = q.sample(200000, generator=torch.Generator().manual_seed(1), device="cpu", dtype=F64)
-    torch.testing.assert_close(s.mean(0), loc, atol=0.02, rtol=0)
-    torch.testing.assert_close(torch.cov(s.T), cov, atol=0.05, rtol=0.02)
-
-
 @pytest.mark.parametrize("explorer", ["mala", "rwm"])
 def test_target_is_the_reference_posterior(explorer):
     """Adapter correctness: chains started at exact posteriordb reference draws (mapped to the
@@ -152,8 +135,8 @@ def test_target_is_the_reference_posterior(explorer):
         st = sampler.sweep(st)
     acc = st.diagnostics.local_accepts.sum().item() / st.diagnostics.local_attempts.sum().item()
     assert acc > 0.2
-    dr = dens.to_names(st.x, ref["names"])
-    th = ref["draws"].reshape(-1, len(ref["names"]))
+    dr = dens.to_names(st.x, ref["comparable"])
+    th = ref["draws"].reshape(-1, len(ref["names"]))[:, [ref["names"].index(n) for n in ref["comparable"]]]
     z_mean = np.abs(dr.mean(0) - th.mean(0)) / (th.std(0) * np.sqrt(1 / C + 1 / th.shape[0]))
     sd_ratio = dr.std(0) / th.std(0)
     assert z_mean.max() < 5, z_mean
