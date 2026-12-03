@@ -18,7 +18,7 @@ seeds the error after 1,200 sweeps is 0.09 [0.057, 0.108] for NRPT and 0.34
 [0.31, 0.38] for reversible PT (script:
 [`docs/figures/make_animation.py`](https://github.com/StarostinV/nrptorch/blob/main/docs/figures/make_animation.py)).*
 
-Design: [`docs/SPEC.md`](https://github.com/StarostinV/nrptorch/blob/main/docs/SPEC.md), [`docs/XRR_BENCHMARK_DESIGN.md`](https://github.com/StarostinV/nrptorch/blob/main/docs/XRR_BENCHMARK_DESIGN.md), [`docs/EXPLORERS_DESIGN.md`](https://github.com/StarostinV/nrptorch/blob/main/docs/EXPLORERS_DESIGN.md).
+Design: [`docs/SPEC.md`](https://github.com/StarostinV/nrptorch/blob/main/docs/SPEC.md), [`docs/EXPLORERS_DESIGN.md`](https://github.com/StarostinV/nrptorch/blob/main/docs/EXPLORERS_DESIGN.md).
 License: MIT.
 
 ## How it works
@@ -99,6 +99,22 @@ B·K chains), 4096 warmup + 8192 production sweeps, 3 seeds. Every target has an
 or analytic ground truth. Code: [`benchmarks/`](https://github.com/StarostinV/nrptorch/tree/main/benchmarks); raw records:
 [`docs/results/`](https://github.com/StarostinV/nrptorch/tree/main/docs/results); figures: `python docs/figures/make_benchmark_figures.py`.
 
+![Round-trip rate vs number of temperatures](https://raw.githubusercontent.com/StarostinV/nrptorch/main/docs/figures/fig_lambda.png)
+
+**Why nonreversible swaps.** A round trip is a replica travelling from the reference
+to the target and back, the unit in which tempering moves information between modes.
+With the deterministic even/odd scheme the round-trip rate rises with the number of
+temperatures K and levels off at 1/(2 + 2Λ), where Λ is the global communication
+barrier of the path (Syed et al. 2022); with random swap parity it peaks and then
+falls towards zero, because each replica's temperature index performs a random walk.
+Left: with exact draws at every temperature (the idealised local exploration the
+theory assumes), measurements (dots, 3 seeds × 16 ladders) sit on the theoretical
+curves (dashed). Right: with the library's random-walk moves, reversible PT still
+follows its curve, while NRPT approaches its limit more slowly because consecutive
+energies are correlated; at K = 257 it reaches 0.090 of the 0.101 limit, against 0.002
+for reversible PT. Script: [`benchmarks/lambda_convergence.py`](https://github.com/StarostinV/nrptorch/blob/main/benchmarks/lambda_convergence.py);
+figure: `python docs/figures/make_lambda_figure.py`.
+
 ![Mode-weight error](https://raw.githubusercontent.com/StarostinV/nrptorch/main/docs/figures/fig_mode_weights.png)
 
 **Mode weights.** Error = total variation between the estimated and the true
@@ -139,17 +155,6 @@ The local kernel is pluggable, so the next step is NRPT with gradient-based (MAL
 HMC) and differential-evolution explorers, each compared against the same kernel
 without tempering.
 
-### Reflectometry (in progress)
-
-A real scientific posterior: X-ray reflectivity of K-slab organic films
-(prior and likelihood from the `layercount` study, reflectivity computed with a
-batched Parratt recursion that matches panpe's Abelès kernel to 1e-9). Correctness
-is judged by calibration over prior-drawn curves (KS of the posterior position of
-the true parameters, with a null that accounts for MCMC dependence) and by whether
-the posterior contains the solutions found by a trained neural posterior estimator,
-by brute-force fits, and the simulating parameters. See
-[`docs/XRR_BENCHMARK_DESIGN.md`](https://github.com/StarostinV/nrptorch/blob/main/docs/XRR_BENCHMARK_DESIGN.md).
-
 ## Contracts
 
 * Densities map `(N, D) -> (N,)`; other shapes raise `ShapeError`. Targets must be
@@ -176,6 +181,5 @@ vectorized sweep must reproduce exactly from the same random numbers; product-la
 invariance from exact tempered draws (means, full cross-covariance, mixed fourth
 moments); the adapted barrier against an analytic value (1.866 vs 1.872);
 ESS/R-hat against arviz-stats; every fix carries a test that fails when the fix is
-reverted. The XRR benchmark has its own tests (`benchmarks/test_xrr.py`, run with
-the layercount environment). All code was reviewed independently before any
+reverted. All code was reviewed independently before any
 benchmark run.
