@@ -25,7 +25,8 @@ Source = "https://github.com/StarostinV/nrptorch"
 Issues = "https://github.com/StarostinV/nrptorch/issues"
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-timeout", "scipy", "arviz"]
+pyro = ["pyro-ppl>=1.9"]
+dev = ["pytest", "pytest-timeout", "scipy", "arviz", "pyro-ppl>=1.9"]
 
 [build-system]
 requires = ["setuptools>=77"]
