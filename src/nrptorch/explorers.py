@@ -112,7 +112,10 @@ def mala_kernel(path, x, log_q, score, beta, step, precond_diag, z, log_u, group
     m_y = y + 0.5 * eps2 * precond_diag * g_y
     log_fwd = -0.5 * ((y - m_x) ** 2 / (eps2 * precond_diag)).sum(-1)
     log_rev = -0.5 * ((x - m_y) ** 2 / (eps2 * precond_diag)).sum(-1)
-    nonfinite = torch.isnan(ell_y) | (ell_y == float("inf")) | (torch.isfinite(ell_y) & ~ok_y)
+    # invalid current state gradient (finite ell, nonfinite grad) is reported too: it freezes
+    # the chain silently otherwise (codex review)
+    nonfinite = (torch.isnan(ell_y) | (ell_y == float("inf")) | (torch.isfinite(ell_y) & ~ok_y)
+                 | (torch.isfinite(ell_x) & ~ok_x))
     log_r = ell_y - ell_x + log_rev - log_fwd
     log_r = torch.where(nonfinite | ~ok_x | ~torch.isfinite(log_r), torch.full_like(log_r, float("-inf")), log_r)
     accept = log_u < log_r.clamp(max=0.0)
@@ -192,6 +195,9 @@ class MALA(_StepSizeMixin):
     def default_step(D: int) -> float:
         return 1.65 / D ** (1 / 6)  # optimal MALA scaling eps^2 ~ D^{-1/3} (Roberts & Rosenthal)
 
+    def config(self) -> dict:
+        return dict(name=self.name)
+
     def draw(self, N, D, generator, device, dtype):
         z = torch.randn(N, D, generator=generator, device=device, dtype=dtype)
         log_u = torch.log(torch.rand(N, generator=generator, device=device, dtype=dtype))
@@ -217,6 +223,10 @@ class HMC(_StepSizeMixin):
 
     def default_step(self, D: int) -> float:
         return 1.0 / (self.n_leapfrog * D ** 0.25)
+
+    def config(self) -> dict:
+        """Trajectory settings change the transition: checkpoints validate them."""
+        return dict(name=self.name, n_leapfrog=self.n_leapfrog, jitter=self.jitter)
 
     def draw(self, N, D, generator, device, dtype):
         p0 = torch.randn(N, D, generator=generator, device=device, dtype=dtype)

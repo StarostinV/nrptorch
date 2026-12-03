@@ -181,3 +181,101 @@ def test_grouped_gradient_explorer_uses_each_groups_target():
         mu, v = m.moments(gi, 1.0)
         z = (x[gi, :, -1].mean(0) - mu) / (v / Bg).sqrt()
         assert z.abs().max() < 4.5, (gi, z)
+
+
+# --------------------------------------------------- non-unit preconditioners (codex review)
+def scalar_hmc(x, p0, beta, eps, M, n, ref_sd=3.0):
+    """Independent numpy HMC on the tempered banana path: returns (y, -dH)."""
+    bn = Banana()
+
+    def ell(v):
+        lq = -0.5 * ((v / ref_sd) ** 2).sum()
+        return lq + beta * (bn.log_p_np(v) - lq)
+
+    def grad(v):
+        gq = -v / ref_sd ** 2
+        return gq + beta * (bn.grad_np(v) - gq)
+    p = p0 / np.sqrt(M)  # momentum ~ N(0, M^{-1})
+    h0 = -ell(x) + 0.5 * (M * p * p).sum()
+    y = x.copy()
+    p = p + 0.5 * eps * grad(y)
+    for i in range(n):
+        y = y + eps * M * p
+        if i < n - 1:
+            p = p + eps * grad(y)
+    p = p + 0.5 * eps * grad(y)
+    h1 = -ell(y) + 0.5 * (M * p * p).sum()
+    return y, -(h1 - h0)
+
+
+def test_hmc_matches_scalar_reference_with_unequal_mass():
+    path, _ = banana_path()
+    g = torch.Generator().manual_seed(4)
+    N, n = 100, 6
+    x = torch.randn(N, 2, generator=g, dtype=F64) * 2
+    p0 = torch.randn(N, 2, generator=g, dtype=F64)
+    beta = torch.rand(N, generator=g, dtype=F64)
+    eps = 0.05 + 0.2 * torch.rand(N, generator=g, dtype=F64)
+    M = torch.stack([0.3 + torch.rand(N, generator=g, dtype=F64), 2.0 + 3 * torch.rand(N, generator=g, dtype=F64)], 1)
+    lq, sc = path.components(x)
+    ref = [scalar_hmc(x[i].numpy(), p0[i].numpy(), float(beta[i]), float(eps[i]), M[i].numpy(), n) for i in range(N)]
+    y_ref = torch.tensor(np.stack([r[0] for r in ref]), dtype=F64)
+    lr = torch.tensor([r[1] for r in ref], dtype=F64)
+    out = hmc_kernel(path, x, lq, sc, beta, eps, M, p0, lr.clamp(max=0) - 1e-9, n)
+    assert out[3].all()
+    torch.testing.assert_close(out[0], y_ref, rtol=0, atol=1e-12)
+    out = hmc_kernel(path, x, lq, sc, beta, eps, M, p0, lr.clamp(max=0) + 1e-9, n)
+    assert not out[3].any()
+
+
+@pytest.mark.parametrize("make", [lambda: MALA(0.4), lambda: HMC(0.25, n_leapfrog=4)])
+def test_product_law_with_unequal_preconditioner_and_mixed_moments(make):
+    """Non-unit, unequal diagonal preconditioner per slot; means, covariance and mixed
+    fourth moments of the product law (catches mass/kinetic convention errors)."""
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).parent))
+    from conftest import GaussianModel
+    gauss = GaussianModel(D=2, sigma=0.5)
+    B, K = 30000, 4
+    s = NRPT(gauss.path(), make(), n_temperatures=K, n_ladders=B, dtype=F64, seed=17)
+    st = s.initialize(gauss.exact_draws(s.betas, B, torch.Generator().manual_seed(6)))
+    pre = torch.tensor([[1.0, 1.0], [0.15, 3.0], [4.0, 0.2], [0.3, 0.05]], dtype=F64)
+    st = st.replace(precond_diag=pre, step_size=st.step_size * 0.6)
+    for _ in range(6):
+        st = s.sweep(st)
+    D = gauss.D
+    mus, vs = zip(*(gauss.tempered_moments(float(b)) for b in s.betas))
+    mu, var = torch.cat(mus), torch.cat(vs)
+    flat = st.x.reshape(B, K * D)
+    zz = (flat - mu) / var.sqrt()
+    zm = zz.mean(0) * math.sqrt(B)
+    zv = ((zz ** 2).mean(0) - 1) / math.sqrt(2 / B)
+    m22 = (zz ** 2).T @ (zz ** 2) / B
+    off = ~torch.eye(K * D, dtype=torch.bool)
+    z22 = (m22[off] - 1) / math.sqrt(8 / B)
+    zmax = max(float(zm.abs().max()), float(zv.abs().max()), float(z22.abs().max()))
+    assert zmax < 5.0, zmax
+
+
+def test_hmc_checkpoint_validates_trajectory_settings():
+    path, _ = banana_path()
+    a = NRPT(path, HMC(0.2, n_leapfrog=7, jitter=True), n_temperatures=3, n_ladders=2, dtype=F64)
+    ck = a.checkpoint(a.initialize())
+    for other in (HMC(0.2, n_leapfrog=2, jitter=True), HMC(0.2, n_leapfrog=7, jitter=False)):
+        b = NRPT(path, other, n_temperatures=3, n_ladders=2, dtype=F64)
+        with pytest.raises(ValueError):
+            b.restore(ck)
+    c = NRPT(path, HMC(0.2, n_leapfrog=7, jitter=True), n_temperatures=3, n_ladders=2, dtype=F64)
+    c.restore(ck)
+
+
+def test_mala_reports_invalid_current_gradient():
+    ref = DiagNormalReference(torch.zeros(1, dtype=F64), torch.ones(1, dtype=F64))
+    path = GeometricPath(ref.log_prob, ref.sample, log_target=lambda x: -torch.sqrt(x[:, 0].abs()))
+    x = torch.zeros(4, 1, dtype=F64)  # finite density, NaN gradient
+    lq, sc = path.components(x)
+    one = torch.ones(4, dtype=F64)
+    out = mala_kernel(path, x, lq, sc, one, one * 0.5, torch.ones(4, 1, dtype=F64),
+                      torch.randn(4, 1, dtype=F64), torch.zeros(4, dtype=F64))
+    assert out[4].all() and not out[3].any()

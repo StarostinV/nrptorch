@@ -387,17 +387,18 @@ class NRPT:
     def config(self) -> dict:
         return dict(K=self.K, B=self.B, G=self.G, L=self.L, exchange=self.exchange, seed=self.seed,
                     dtype=str(self.dtype), explorer=getattr(self.explorer, "name", None),
+                    explorer_config=(self.explorer.config() if hasattr(self.explorer, "config") else None),
                     betas=self.betas.cpu())
 
     def checkpoint(self, state: NRPTState) -> dict:
-        return dict(version=4, config=self.config(), state=state.to_dict(),
+        return dict(version=5, config=self.config(), state=state.to_dict(),
                     rng=self.rng.get_state())
 
     def restore(self, ckpt: dict) -> NRPTState:
-        if ckpt.get("version") != 4:
+        if ckpt.get("version") != 5:
             raise ValueError(f"unsupported checkpoint version {ckpt.get('version')!r}")
         cfg, mine = ckpt["config"], self.config()
-        for k in ("K", "B", "G", "L", "exchange", "dtype", "explorer"):
+        for k in ("K", "B", "G", "L", "exchange", "dtype", "explorer", "explorer_config"):
             if cfg[k] != mine[k]:
                 raise ValueError(f"checkpoint {k}={cfg[k]!r} incompatible with sampler {mine[k]!r}")
         self.rng.set_state(ckpt["rng"])
