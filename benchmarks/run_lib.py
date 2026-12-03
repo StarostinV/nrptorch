@@ -127,7 +127,7 @@ def run_arm(cfg: dict, t: T.Target, device, dtype):
 
 
 WALKER_FIELDS = ("rhat_max", "ess_bulk_min", "ess_tail_min", "ess_mean_min", "n_invalid_coords", "gmm_tv_se",
-                 "gmm_frac_chains_all")
+                 "gmm_frac_chains_all", "w_se", "ind_ess", "frac_switch")
 
 
 def unit_metrics(res, t: T.Target) -> dict:
@@ -231,6 +231,10 @@ def load_done(out: Path) -> set:
             break
         if r.get("status") == "ok" and not r.get("dirty", True) and "config" in r:
             done.add(key(r["config"], r, r["device"], r["dtype"]))
+    text = out.read_text()
+    if text and not text.endswith("\n"):  # valid last record without its newline: restore it
+        with out.open("a") as f:
+            f.write("\n")
     return done
 
 
