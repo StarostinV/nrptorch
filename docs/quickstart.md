@@ -1,5 +1,9 @@
 # Quickstart
 
+The shortest route is [`nrptorch.sample`](guide/sample.md): one call, with a
+diagnostic report and the log-evidence. This page shows the classes it uses,
+which give full control over each step.
+
 The example samples a two-mode posterior in two dimensions. The prior is the
 reference distribution; the likelihood is a mixture of two narrow Gaussians
 centred at (-2, 0) and (2, 0). It runs on CPU in a few seconds.

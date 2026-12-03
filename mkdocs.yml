@@ -54,6 +54,8 @@ nav:
       - Writing densities: densities.md
   - Benchmarks: benchmarks.md
   - User guide:
+      - One-call sampling: guide/sample.md
+      - Log-evidence: guide/evidence.md
       - Adaptation: guide/adaptation.md
       - Local explorers: guide/explorers.md
       - Many posteriors at once: guide/groups.md
@@ -61,6 +63,7 @@ nav:
       - Checkpoint and resume: guide/checkpoint.md
       - Devices and dtypes: guide/devices.md
   - API reference:
+      - One-call interface: api/api.md
       - Sampler: api/sampler.md
       - Paths and references: api/paths.md
       - Explorers: api/explorers.md

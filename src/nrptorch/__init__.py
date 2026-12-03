@@ -18,3 +18,7 @@ __version__ = "0.2.0.dev0"
 
 from .adaptation import AdaptationConfig, ScheduleError, schedule_from_barrier  # noqa: E402
 __all__ += ["AdaptationConfig", "ScheduleError", "schedule_from_barrier"]
+
+from .api import Result, TorchDistributionReference, sample  # noqa: E402
+from . import evidence  # noqa: E402,F401
+__all__ += ["sample", "Result", "TorchDistributionReference"]

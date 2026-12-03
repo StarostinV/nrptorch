@@ -33,39 +33,29 @@ for GPU runs). From source: `pip install -e ".[dev]"`.
 
 ```python
 import torch
-from nrptorch import NRPT, GeometricPath, RandomWalkMH, DiagNormalReference
-from nrptorch import diagnostics as dg
+import nrptorch
 
-D = 2
-prior = DiagNormalReference(torch.zeros(D), 3.0 * torch.ones(D))   # N(0, 3^2 I)
+prior = torch.distributions.Normal(torch.zeros(2), 3.0)      # N(0, 3^2 I) over R^2
 centers = torch.tensor([[-2.0, 0.0], [2.0, 0.0]])
 
-
-def log_likelihood(x):                      # (N, D) -> (N,)
+def log_likelihood(x):                                       # (N, 2) -> (N,), batched
     d2 = ((x[:, None, :] - centers.to(x)) ** 2).sum(-1)
     return torch.logsumexp(-0.5 * d2 / 0.3**2, dim=1)
 
-
-path = GeometricPath(prior.log_prob, prior.sample, log_likelihood=log_likelihood)
-sampler = NRPT(path, RandomWalkMH(step_size=0.3), n_temperatures=16, n_ladders=8,
-               device="cpu", dtype=torch.float32, seed=0)      # device="cuda" for the GPU
-state = sampler.initialize()
-state, info = sampler.warmup(state, n_sweeps=1024, adapt_schedule=True, adapt_local=True)
-result = sampler.sample(state, n_sweeps=2048, thin=2)
-
-result.samples        # (S, B, D): cold-temperature draws of B independent ladders
-result.diagnostics    # swap rejection per edge, barrier estimate, round-trip rate, ...
-dg.rhat(result.samples[..., 0])      # rank-normalized split R-hat across ladders
-dg.ess_bulk(result.samples[..., 0])  # bulk ESS
-torch.save(sampler.checkpoint(result.state), "ckpt.pt")   # exact resume, incl. RNG state
+res = nrptorch.sample(log_likelihood, prior, n_samples=2048, n_temperatures=16,
+                      device="cpu")                          # device="cuda" for the GPU
+print(res)              # round trips, swap rejection, log-evidence, ESS / R-hat, warnings
+res.samples             # (S, ladders, D) draws from the posterior
+res.log_evidence        # log marginal likelihood (stepping-stone estimate)
 ```
 
-Warmup adapts the temperature ladder (equal estimated swap rejection per
-neighbouring pair), per-temperature step sizes and a diagonal preconditioner,
-then freezes them. `n_groups` samples many independent posteriors in one run,
-and `exchange="reversible"` gives the classical randomized-parity baseline. The
-documentation covers these, the gradient-based explorers (MALA, HMC) and the
-diagnostics.
+`sample` adapts the temperature ladder, step sizes and a diagonal preconditioner
+during warmup, then freezes them, and flags runs that should not be trusted (for
+example disagreeing ladders, no round trips, or a ladder that is too coarse). The
+explorer can be random-walk Metropolis (default), MALA, HMC, or an ensemble move
+(stretch, differential evolution). The [documentation](https://starostinv.github.io/nrptorch/)
+covers the underlying classes (`NRPT`, `GeometricPath`, the explorers) for full
+control: many posteriors in one run, checkpoints, and custom adaptation.
 
 ## How it works
 
