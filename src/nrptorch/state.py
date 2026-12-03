@@ -73,9 +73,10 @@ class Diagnostics:
         its next observation at slot 0. Only completed trips are counted.
         ``round_trip_rate`` = completed trips / (sweeps * ladders), i.e. trips
         per sweep per ladder summed over the K labels of a ladder.
-        ``predicted_round_trip_rate`` (DEO only; omitted for the reversible
-        baseline) is the idealized-exploration formula
-        1 / (2 + 2 * sum_i r_i / (1 - r_i)) with r_i the mean edge rejection.
+        ``predicted_round_trip_rate`` (DEO only) is the idealized-exploration formula
+        1 / (2 + 2 * sum_i r_i / (1 - r_i)) with r_i the mean edge rejection; the key
+        is absent (not NaN) for the reversible baseline or when any edge has no
+        finite rejection estimate.
         """
         att = self.edge_attempts.double().cpu()
         safe = att.clamp(min=1)

@@ -18,8 +18,7 @@ seeds the error after 1,200 sweeps is 0.09 [0.057, 0.108] for NRPT and 0.34
 [0.31, 0.38] for reversible PT (script:
 [`docs/figures/make_animation.py`](https://github.com/StarostinV/nrptorch/blob/main/docs/figures/make_animation.py)).*
 
-Documentation: [`docs/`](https://github.com/StarostinV/nrptorch/tree/main/docs)
-(build with `pip install -e ".[docs]" && mkdocs build --strict`). License: MIT.
+Documentation: <https://starostinv.github.io/nrptorch/>. License: MIT.
 
 ## Installation
 

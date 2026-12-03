@@ -1,6 +1,6 @@
 """Warmup-only adaptation: annealing schedule, RWM step sizes, diagonal preconditioner.
 
-Round structure (spec 6.1): warmup is split into rounds of geometrically
+Round structure: warmup is split into rounds of geometrically
 growing length (first_round, 2*first_round, ...); the remainder of the budget
 is folded into the last round. In each round the first ``discard_frac`` of
 sweeps re-equilibrate after the previous round's parameter change and are

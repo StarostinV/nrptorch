@@ -337,6 +337,11 @@ class NRPT:
         ``adapt_local`` tunes step sizes and the diagonal preconditioner. Pass an
         ``AdaptationConfig`` as ``adaptation`` for full control (overrides the
         flags). All adapted parameters are frozen when warmup returns.
+
+        ``info``: with adaptation, a dict with ``rounds`` (one record per adaptation
+        round: betas, edge rejections, barrier, round-trip rate, ...), ``final_round``
+        and ``cumulative`` (the summary of all warmup sweeps); without adaptation, the
+        plain diagnostics summary of the warmup sweeps (``Diagnostics.summary``).
         """
         from .adaptation import AdaptationConfig, adaptive_warmup
         if adaptation is None and (adapt_schedule or adapt_local):

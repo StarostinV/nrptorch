@@ -1,5 +1,6 @@
 site_name: nrptorch
 site_description: GPU-native nonreversible parallel tempering in PyTorch
+site_url: https://starostinv.github.io/nrptorch/
 repo_url: https://github.com/StarostinV/nrptorch
 repo_name: StarostinV/nrptorch
 docs_dir: docs
