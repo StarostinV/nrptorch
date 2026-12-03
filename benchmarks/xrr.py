@@ -150,7 +150,13 @@ class XRRProblem:
             rho_{k+1} = rho_k + D + x - a otherwise.
         The uniform prior on the feasible set has density prod_k L_k(rho_k) / Z in w
         (the Jacobian of the map; Z = c_K span^(K-1) is a constant). Returns
-        (rho (N,K), sum_k log L_k (N,))."""
+        (rho (N,K), sum_k log L_k (N,)).
+
+        Boundary convention: half-open. Forward maps x = a to the upper piece's start
+        rho_k + D (unless that piece is empty); the lower piece's endpoint rho_k - D is reached
+        only in that empty-upper case. The inverse (v < r -> lower) therefore maps both
+        rho_k - D and rho_k + D to w = a / L: a bijection almost everywhere, which is all the
+        continuous prior needs (measure-zero boundary)."""
         lo, span = self._rho
         hi, Dl = lo + span, P.D_RHO_MIN
         rho = [lo + span * w[:, 0]]
@@ -161,7 +167,10 @@ class XRRProblem:
             b = (hi - r - Dl).clamp(min=0)
             L = a + b
             x = w[:, k] * L
-            rho.append(torch.where(x < a, lo + x, r + Dl + (x - a)))
+            # lower piece if x < a, or always when the upper piece is empty (b = 0): with w
+            # saturated to 1, x = a would otherwise select the empty upper piece (codex review)
+            lower = (x < a) | (b <= 0)
+            rho.append(torch.where(lower, lo + x, r + Dl + (x - a)))
             logL = logL + torch.log(L)
         return torch.stack(rho, 1), logL
 

@@ -363,17 +363,22 @@ def test_gap_reference_is_the_prior_and_has_no_wall(K):
     # no zero-density region: finite for arbitrary (also extreme) z
     zz = torch.randn(2000, pr.NS, generator=g, dtype=F64) * 6
     assert torch.isfinite(pr.log_reference(zz)).all()
-    # the density in w-coordinates is prod L_k / Z: check E_w-uniform[...] consistency by
-    # importance weights: draws from the prior mapped to w have density ratio ~ prod L_k
+    # the density in w-coordinates is prod L_k / Z. Check with a statistic the weighting
+    # changes (the mean of w is 0.5 by symmetry with or without weights): f = 1[8 <= rho_1 <= 14],
+    # where L_1 is smallest (both pieces present), so E_prior[f] = E_unif-w[f prod L]/E_unif-w[prod L]
+    # is clearly below the unweighted E_unif-w[f] (K = 2: 0.5625 vs 0.6).
     w_draws = torch.sigmoid(z[:, K:2 * K])
-    logL = pr.gap_forward(w_draws)[1]
-    w_unif = torch.rand(40000, K, generator=g, dtype=F64)
-    logL_u = pr.gap_forward(w_unif)[1]
-    # E_prior[f(w)] = E_unif[f(w) L(w)] / E_unif[L(w)] for f = w_k
+    rho_d, _ = pr.gap_forward(w_draws)
+    w_unif = torch.rand(200000, K, generator=g, dtype=F64)
+    rho_u, logL_u = pr.gap_forward(w_unif)
     wt = torch.exp(logL_u - logL_u.max())
-    est = (w_unif * wt[:, None]).sum(0) / wt.sum()
-    torch.testing.assert_close(est, w_draws.mean(0), rtol=0, atol=0.01)
-    del logL
+    band = lambda r: ((r[:, 0] >= 8) & (r[:, 0] <= 14)).double()
+    f_u = band(rho_u)
+    est = float((f_u * wt).sum() / wt.sum())
+    obs = float(band(rho_d).mean())
+    unweighted = float(f_u.mean())
+    assert abs(est - obs) < 0.012, (est, obs)  # ~4 SE of the 40k-draw estimate
+    assert unweighted - obs > 0.02, (unweighted, obs)  # the statistic is sensitive to L
 
 
 @pytest.mark.parametrize("K", [2, 4])
@@ -426,3 +431,22 @@ def test_reference_density_matches_reference_sampler(sld_param):
     fresh = pr.sample_reference(N, generator=g, device="cpu", dtype=F64)
     p = min(ks_2samp(x[:, j].numpy(), fresh[:, j].numpy()).pvalue for j in range(pr.NS))
     assert p > 1e-4, p
+
+
+@pytest.mark.parametrize("dt", [torch.float32, F64])
+def test_gap_saturated_coordinates_stay_in_support(dt):
+    """codex case: K = 2, SLD logits (log 9, 40): rho_1 = 15, b = 0, sigmoid(40) == 1."""
+    d = X.simulate_curves(2, 1, seed=140)
+    pr = X.XRRProblem(2, d["q"], d["y"], d["s"], device="cpu", dtype=dt, sld_param="gap")
+    z = torch.zeros(6, pr.NS, dtype=dt)
+    z[:, 2] = torch.tensor([math.log(9.0)] * 3 + [-40.0] * 3, dtype=dt)  # rho_1 = 15 or ~6
+    z[:, 3] = torch.tensor([40.0, -40.0, 0.0] * 2, dtype=dt)
+    u = pr.z_to_u(z)
+    rho = 6 + 10 * u[:, 2:4]
+    assert ((rho >= 6) & (rho <= 16)).all(), rho
+    assert ((rho[:, 1] - rho[:, 0]).abs() >= X.P.D_RHO_MIN - 1e-9).all(), rho
+    # extreme logits on every coordinate: always inside the support
+    g = torch.Generator().manual_seed(9)
+    zz = (torch.rand(5000, pr.NS, generator=g, dtype=F64) * 2 - 1).to(dt) * 60
+    rr = 6 + 10 * pr.z_to_u(zz)[:, 2:4]
+    assert ((rr >= 6) & (rr <= 16)).all() and ((rr[:, 1] - rr[:, 0]).abs() >= X.P.D_RHO_MIN - 1e-9).all()
