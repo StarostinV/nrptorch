@@ -19,7 +19,7 @@ wired via `core.sshCommand`). Nested in llmlib, gitignored there.
 | Slot-parameter groups (G posteriors per run) | merged b0f265a; codex: no BLOCKING; G=1 bit-identical | - |
 | GMM suite (exact-truth multimodal, user request 3 Dec) | done 00:15-01:51 from worktree @ 0f9e700, 144/144 ok; docs/results/gmm.jsonl | timings of records ~2-13 inflated (GPU shared with a precision probe 00:15:35-00:20:55) and possibly ~01:38-01:44 (CPU animation renders); accuracy unaffected |
 | README, figures, animation | done 3 Dec: docs/figures/{fig_mode_weights,fig_throughput}.png, nrpt_gmm2d.{gif,mp4} (NRPT vs reversible PT, user asked for a stronger baseline than untempered RWM) | - |
-| XRR benchmark | design approved 3 Dec; code reviewed (3 rounds, last clean at 22ea251); Parratt kernel 13af4ee/7412030 | kernel r2 review: float32 critical-edge value inaccurate (0.988 vs 1.0) -> measure float64 Parratt speed on idle GPU, then budget |
+| XRR benchmark | RUNNING since 02:53 3 Dec (local 3060, shared with other jobs), worktree ../nrptorch_wt_xrrrun @ f4f415d (codex: no BLOCKING); queue results/queue.sh: K=1,2,4 cal + K=4 sel x {nrpt,rpt,rwm,ensemble,de} (+npe K=4), then gmm_ensemble suite; ETA ~13 h | analyse with benchmarks/xrr_analyze.py; non-blocking: gmm_tv_se for ens/de bootstraps walkers (do not report), GMM ensemble init nonfinite uncounted |
 | Next (user-approved 3 Dec) | DE-MC baseline (bitwise vs panpe DEMove), then HMC/MALA explorer design (recompute gradients; compare NRPT(X) vs untempered X), then DE explorer; tempered SMC, dynesty NS on XRR, Pigeons.jl as further baselines | - |
 
 ## Benchmark headline (main suite: K=32 temps, B=16 ladders, 4096 warmup + 8192 sweeps, 3 seeds; medians)
