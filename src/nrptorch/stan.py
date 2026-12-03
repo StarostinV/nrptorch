@@ -277,9 +277,11 @@ def toolchain_identity() -> str:
 
 def cache_key(source: str, stem: str, toolchain: Optional[str] = None) -> str:
     """Directory name of a compiled model: the file stem plus a hash of the source text and the
-    toolchain identity (``toolchain_identity``). Any change gives a new library path, so a stale
-    library is never reused or already loaded under the same name, and different models with
-    the same file name never collide."""
+    toolchain identity (``toolchain_identity``). A changed model, BridgeStan version or compiler
+    gives a new library path, so such a library is never reused or already loaded under the same
+    name, and different models with the same file name never collide. Not covered: edits inside
+    the BridgeStan installation other than its version, and build tools found on PATH other than
+    the compiler; use a stable, unmodified BridgeStan installation."""
     import hashlib
     tc = toolchain if toolchain is not None else toolchain_identity()
     h = hashlib.sha256("\0".join([source, tc]).encode()).hexdigest()[:16]
@@ -303,15 +305,20 @@ class _CompileLocks:
     def __enter__(self):
         import fcntl
         import warnings
-        self.files = [open(self.cache / ".compile.lock", "a")]
-        fcntl.flock(self.files[0], fcntl.LOCK_EX)
+        self.files = []
         try:
-            f = open(compile_lock_path(), "a")
-        except OSError as e:
-            warnings.warn(f"cannot open {compile_lock_path()} ({e}); locking per cache directory only")
-        else:
-            self.files.append(f)
-            fcntl.flock(f, fcntl.LOCK_EX)
+            self.files.append(open(self.cache / ".compile.lock", "a"))
+            fcntl.flock(self.files[0], fcntl.LOCK_EX)
+            try:
+                f = open(compile_lock_path(), "a")
+            except OSError as e:
+                warnings.warn(f"cannot open {compile_lock_path()} ({e}); locking per cache directory only")
+            else:
+                self.files.append(f)
+                fcntl.flock(f, fcntl.LOCK_EX)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
         return self
 
     def __exit__(self, *exc):

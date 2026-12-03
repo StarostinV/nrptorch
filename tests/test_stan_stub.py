@@ -220,6 +220,27 @@ def test_caller_environment_does_not_reach_the_key(monkeypatch):
     assert S.toolchain_identity() == tc  # irrelevant: builds run in a clean environment
 
 
+def test_build_subprocess_gets_only_the_passthrough_environment(monkeypatch):
+    """Direct check (independent of what model_info can reveal): the compiler subprocess sees
+    only PASSTHROUGH_ENV, plus the pinned compiler as a make argument."""
+    import subprocess
+    import nrptorch.stan as S
+    seen = {}
+
+    class Done:
+        returncode, stdout, stderr = 0, "/x/model_model.so\n", ""
+
+    def fake_run(cmd, **kw):
+        seen.update(cmd=cmd, env=kw.get("env"))
+        return Done()
+    monkeypatch.setenv("STAN_NO_RANGE_CHECKS", "true")
+    monkeypatch.setenv("CXXFLAGS", "-O0")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert S._build("m.stan", "/root", ["STAN_THREADS=true", "CXX=/usr/bin/g++"]) == "/x/model_model.so"
+    assert set(seen["env"]) <= set(S.PASSTHROUGH_ENV)
+    assert "CXX=/usr/bin/g++" in seen["cmd"] and "STAN_THREADS=true" in seen["cmd"]
+
+
 def test_make_local_is_refused(monkeypatch, tmp_path):
     pytest.importorskip("bridgestan")
     import nrptorch.stan as S
