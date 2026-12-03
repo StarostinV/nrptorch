@@ -17,8 +17,10 @@ wired via `core.sshCommand`). Nested in llmlib, gitignored there.
 | M2 adaptation + ESS/R-hat | done 2026-12-02 (e5f8c28..a45c386), codex x3 (last round clean) | - |
 | Benchmark campaign | done 2026-12-02 19:15-20:32, commit a45c386, RTX 3060, fp32; results/ (local, git-excluded): main.jsonl 117, allocation.jsonl 54, throughput.jsonl 66; 0 errors | summary below |
 | Slot-parameter groups (G posteriors per run) | merged b0f265a; codex: no BLOCKING; G=1 bit-identical | - |
-| GMM suite (exact-truth multimodal, user request 3 Dec) | running since 00:15 from worktree ../nrptorch_wt_gmmrun @ 0f9e700 (codex r2: no BLOCKING); results/gmm.jsonl there | summarize; re-time records ~2-13 (GPU shared 00:15:35-00:20:55 with a precision probe; accuracy unaffected, wall time inflated) |
-| XRR benchmark | design approved 3 Dec; target/ensemble/runner/analysis at 8405ce4; NPE checkpoint copied from galvani (md5 c29f6563...) | codex review running; then throughput measurement and budget decision |
+| GMM suite (exact-truth multimodal, user request 3 Dec) | done 00:15-01:51 from worktree @ 0f9e700, 144/144 ok; docs/results/gmm.jsonl | timings of records ~2-13 inflated (GPU shared with a precision probe 00:15:35-00:20:55) and possibly ~01:38-01:44 (CPU animation renders); accuracy unaffected |
+| README, figures, animation | done 3 Dec: docs/figures/{fig_mode_weights,fig_throughput}.png, nrpt_gmm2d.{gif,mp4} (NRPT vs reversible PT, user asked for a stronger baseline than untempered RWM) | - |
+| XRR benchmark | design approved 3 Dec; code reviewed (3 rounds, last clean at 22ea251); Parratt kernel 13af4ee/7412030 | kernel r2 review: float32 critical-edge value inaccurate (0.988 vs 1.0) -> measure float64 Parratt speed on idle GPU, then budget |
+| Next (user-approved 3 Dec) | DE-MC baseline (bitwise vs panpe DEMove), then HMC/MALA explorer design (recompute gradients; compare NRPT(X) vs untempered X), then DE explorer; tempered SMC, dynesty NS on XRR, Pigeons.jl as further baselines | - |
 
 ## Benchmark headline (main suite: K=32 temps, B=16 ladders, 4096 warmup + 8192 sweeps, 3 seeds; medians)
 Estimators: run.py docstring. ESS = min-over-coords rank-normalized bulk ESS of cold draws; w_err = |P_hat(minority mode) - P|.
@@ -37,6 +39,11 @@ Estimators: run.py docstring. ESS = min-over-coords rank-normalized bulk ESS of 
   gauss_iso_16, funnel_10, because sweep cost is flat until the GPU saturates; round-trip rate saturates near
   K=128 (mix_sep_10: 0.031-0.033). The CPU heuristic K-1 ~ 2*Lambda (~11 for mix_sep_10) is far from the GPU
   optimum. Needs replication (3 seeds) before quoting.
+
+## GMM headline (K=128 x B=16 vs 2048 RWM chains, 3 seeds; TV of component weights, exact)
+- D<=8: NRPT best everywhere; from one mode D=8: NRPT 0.04-0.07, RPT 0.28-0.37, RWM 0.39-0.47.
+- D=16, 32: all methods fail (TV 0.2-0.8); NRPT round trips ~0.002 (D=16), 0 (D=32).
+- Untempered RWM from one mode: R-hat 1.00-1.03 while missing 3/4 or 7/8 components.
 
 ## XRR facts
 - Likelihood equals layercount's float64 Parratt NS log-likelihood to 1e-9 (K=1,2,4).
