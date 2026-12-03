@@ -19,6 +19,12 @@ parameter, or an observation outside the support, i.e. zero likelihood) is score
 log-likelihood -inf; such states are counted (``n_invalid_states``) and reported in the run
 diagnostics. Batches containing them are bisected, so valid states keep batched speed.
 
+Known limitations (shared with Pyro's NUTS, which uses the same transforms): a latent whose
+distribution declares a wider support than it has (e.g. some TransformedDistributions) is
+explored on the declared support; boundary-heavy priors (e.g. LKJ with small concentration, or
+very narrow float32 intervals) can give a few exact prior draws a nonfinite density, which the
+sampler counts as nonfinite reference draws (``nonfinite_reference`` in the diagnostics).
+
 Version 1 scope: continuous latent sites with unscaled, unmasked priors (no ``poutine.scale`` /
 ``mask`` on latents, no ``obs_mask`` imputation); no subsampling plates; static model
 structure. Everything else raises ``PyroModelError``. The model, its data and any
@@ -114,11 +120,27 @@ def _constraint_has_tensors(c, seen=None) -> bool:
     return False
 
 
-def _is_validation_error(e: Exception) -> bool:
-    """torch/Pyro distribution validation failures (invalid parameter or value outside the support)."""
-    msg = str(e)
-    return isinstance(e, ValueError) and ("satisfy the constraint" in msg or "within the support" in msg
-                                           or "Expected value argument" in msg)
+def _is_validation_error(e: BaseException) -> bool:
+    """A distribution-validation failure (invalid parameter, value outside the support).
+    Recognized by torch's validation messages ("Expected parameter ...", "Expected value
+    argument ...", possibly after Pyro's "Error while computing log_prob at site ..." prefix), or
+    by a ValueError raised inside torch/pyro distribution code whose message is not about shapes
+    (shape errors are model bugs and must propagate). The cause chain is followed."""
+    import traceback
+    seen = set()
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, ValueError):
+            lines = [ln.strip().lower() for ln in str(e).splitlines()]
+            if any(ln.startswith(("expected parameter", "expected value argument")) for ln in lines):
+                return True
+            frames = traceback.extract_tb(e.__traceback__)
+            origin = frames[-1].filename.replace("\\", "/") if frames else ""
+            if ("/torch/distributions/" in origin or "/pyro/distributions/" in origin) and not any(
+                    w in str(e).lower() for w in ("shape", "size", "dimension", "broadcast")):
+                return True
+        e = e.__cause__ or e.__context__
+    return False
 
 
 def _all_params_valid(fn) -> bool:
@@ -359,14 +381,24 @@ class PyroModelPath:
     def _invalid_state(self, row: Tensor) -> tuple[Tensor, Tensor]:
         """One state for which Pyro's validation raised: log-likelihood -inf. The log prior is
         kept (evaluated without validation) when every latent value lies in its support and every
-        prior parameter is valid - always the case for exact prior draws - else it is -inf too."""
+        prior parameter is valid - always the case for exact prior draws - else it is -inf too
+        (also when the unvalidated re-run itself fails, e.g. a non-PD covariance). Results are
+        attached to ``row``'s autograd graph (zero gradient), so gradient explorers simply reject."""
         self.n_invalid_states += 1
-        tr, ladj = self._run(row, batched=False, validate=False)
-        ok = all(bool(tr.nodes[n]["fn"].support.check(tr.nodes[n]["value"]).all())
-                 and _all_params_valid(tr.nodes[n]["fn"]) for n in self.names)
-        lp, _ = self._score(tr, ladj, None, row[None])
         ninf = torch.full((), float("-inf"), dtype=row.dtype, device=row.device)
-        return (lp if ok and bool(torch.isfinite(lp)) else ninf), ninf
+        lp = ninf
+        try:
+            tr, ladj = self._run(row, batched=False, validate=False)
+            ok = all(bool(tr.nodes[n]["fn"].support.check(tr.nodes[n]["value"]).all())
+                     and _all_params_valid(tr.nodes[n]["fn"]) for n in self.names)
+            if ok:
+                lp_ok, _ = self._score(tr, ladj, None, row[None])
+                if bool(torch.isfinite(lp_ok)):
+                    lp = lp_ok
+        except Exception:  # noqa: BLE001 - the state is invalid either way
+            pass
+        zero = (row * 0).sum() if row.requires_grad else 0.0
+        return lp + zero, ninf + zero
 
     def _single(self, row: Tensor) -> tuple[Tensor, Tensor]:
         try:

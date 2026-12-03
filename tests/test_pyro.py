@@ -377,3 +377,35 @@ def test_bisection_isolates_invalid_states():
     good = u[~bad, 0]
     want = dist.Weibull(good, 1.0).log_prob(y)
     assert torch.allclose(ll[~bad], want, rtol=1e-12, atol=1e-12)
+
+
+def test_review_r7_fallbacks():
+    """Geometric's differently worded validation error is isolated; a non-PD covariance in the
+    unvalidated re-run does not crash; an all-invalid batch keeps gradients computable."""
+    y0 = torch.tensor(0.0, dtype=F64)
+
+    def geometric(y):
+        x = pyro.sample("x", dist.Normal(torch.tensor(1.0, dtype=F64), 1.0))
+        pyro.sample("y", dist.Geometric(probs=x.clamp(0, 1)), obs=y)
+
+    def mvn(y):
+        x = pyro.sample("x", dist.Normal(torch.tensor(1.0, dtype=F64), 1.0))
+        cov = x[..., None, None] * torch.eye(2, dtype=F64)
+        pyro.sample("y", dist.MultivariateNormal(torch.zeros(2, dtype=F64), covariance_matrix=cov), obs=y)
+
+    for vec in (True, False):
+        ll = PyroModelPath(geometric, (y0,), check=False, vectorize=vec).log_likelihood(
+            torch.tensor([[0.0], [0.5]], dtype=F64))
+        assert ll[0] == float("-inf") and torch.isfinite(ll[1])
+        lp, ll = PyroModelPath(mvn, (torch.zeros(2, dtype=F64),), check=False, vectorize=vec).densities(
+            torch.tensor([[-1.0], [2.0]], dtype=F64))
+        assert ll[0] == float("-inf") and torch.isfinite(ll[1])
+
+    def lognormal():
+        pyro.sample("a", dist.LogNormal(torch.tensor(0.0, dtype=F64), 1.0))
+    from nrptorch.explorers import _ell_and_grad
+    mp = PyroModelPath(lognormal)
+    from nrptorch.paths import GeometricPath
+    path = GeometricPath(mp.log_prior, mp.sample_prior, log_likelihood=mp.log_likelihood)
+    out = _ell_and_grad(path, torch.tensor([[-1000.0]], dtype=F64), torch.tensor([1.0], dtype=F64))
+    assert out is not None
