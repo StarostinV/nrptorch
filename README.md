@@ -67,64 +67,72 @@ and `exchange="reversible"` gives the classical randomized-parity baseline. The
 documentation covers these, the gradient-based explorers (MALA, HMC) and the
 diagnostics.
 
-## Benchmarks
+## How it works
 
-Unless stated otherwise: RTX 3060, float32, same number of target-density evaluations per sweep
-for every method (NRPT and reversible PT: B ladders × K temperatures; untempered RWM:
-B·K chains), 4096 warmup + 8192 production sweeps, 3 seeds. Every target has an exact
-or analytic ground truth. Code: [`benchmarks/`](https://github.com/StarostinV/nrptorch/tree/main/benchmarks); raw records:
-[`docs/results/`](https://github.com/StarostinV/nrptorch/tree/main/docs/results); figures: `python docs/figures/make_benchmark_figures.py`.
+**Tempering.** A local MCMC kernel can remain trapped in one mode when
+transitions between modes are unlikely. Parallel tempering (Swendsen & Wang 1986; Geyer 1991; Hukushima &
+Nemoto 1996) runs replicas on a ladder of distributions
+π_β ∝ reference^(1−β) · target^β, from an easy reference at β = 0 (sampled exactly
+here) to the target at β = 1. Neighbouring replicas swap states, so a state that
+changes mode at a hot temperature, where the barrier is lower, can travel down to
+the target.
+
+![Tempered densities between a broad reference and a bimodal target](https://raw.githubusercontent.com/StarostinV/nrptorch/main/docs/figures/fig_tempering.png)
+
+**Nonreversible swaps.** With swaps on randomly chosen pairs (classical, reversible
+PT), a replica's temperature performs a random walk: under efficient local
+exploration, a round trip from the reference to the target and back takes ~K²
+sweeps for K temperatures. Alternating the even pairs (0,1), (2,3), … and the odd
+pairs (1,2), (3,4), … (Okabe et al. 2001) makes replicas keep their direction until
+a swap is rejected or they reach an end of the ladder. With this nonreversible
+scheme the round-trip rate per sweep and ladder converges to 1/(2 + 2Λ) as K grows,
+where the communication barrier Λ depends only on the path from reference to
+target (Syed et al. 2022).
+
+![Temperature index of three replicas, NRPT vs reversible PT](https://raw.githubusercontent.com/StarostinV/nrptorch/main/docs/figures/fig_index_paths.png)
+
+*Temperature of three replicas over 300 sweeps, one ladder of 16 temperatures on
+the bimodal target above; each sampler adapted its own ladder and step sizes, with
+the same random-walk moves (four local steps per sweep).*
 
 ![Round-trip rate vs number of temperatures](https://raw.githubusercontent.com/StarostinV/nrptorch/main/docs/figures/fig_lambda.png)
 
-**Why nonreversible swaps.** A round trip is a replica travelling from the reference
-to the target and back, the unit in which tempering moves information between modes.
-With the deterministic even/odd scheme the round-trip rate rises with the number of
-temperatures K and levels off at 1/(2 + 2Λ), where Λ is the global communication
-barrier of the path (Syed et al. 2022); with random swap parity it peaks and then
-falls towards zero, because each replica's temperature index performs a random walk.
-Left: with exact draws at every temperature (the idealised local exploration the
-theory assumes), measurements (dots, 3 seeds × 16 ladders) sit on the theoretical
-curves (dashed). Right: with the library's random-walk moves, reversible PT still
-follows its curve, while NRPT approaches its limit more slowly because consecutive
-energies are correlated; at K = 257 it reaches 0.090 of the 0.101 limit, against 0.002
-for reversible PT (CPU, float64, 4096 adaptive warmup sweeps, then burn-in until every
-replica has visited the reference). Script: [`benchmarks/lambda_convergence.py`](https://github.com/StarostinV/nrptorch/blob/main/benchmarks/lambda_convergence.py);
-figure: `python docs/figures/make_lambda_figure.py`.
+*Round trips per sweep against the number of temperatures (CPU, float64, 3 seeds ×
+16 ladders). Left: exact draws at every temperature, the idealized local
+exploration assumed by the theory; measurements sit on the theoretical curves.
+Right: the library's random-walk moves on the four-mode mixture from the
+animation; the rates fall below the ideal-exploration predictions at small and
+intermediate K, and NRPT approaches its limit more slowly (0.090 of 0.101 at
+K = 257, against 0.002 for reversible PT). Script:
+[`benchmarks/lambda_convergence.py`](https://github.com/StarostinV/nrptorch/blob/main/benchmarks/lambda_convergence.py).*
+
+More detail: [How NRPT works](https://starostinv.github.io/nrptorch/concepts/).
+
+## Benchmarks
+
+Targets with exact ground truth, compared at equal target-density evaluations per
+sweep (NRPT and reversible PT: B ladders × K temperatures; untempered random-walk
+Metropolis: B·K chains), all with one random-walk step per sweep, 4096 warmup +
+8192 sweeps, 3 seeds, RTX 3060.
 
 ![Mode-weight error](https://raw.githubusercontent.com/StarostinV/nrptorch/main/docs/figures/fig_mode_weights.png)
 
-**Mode weights.** Error = total variation between the estimated and the true
-mode/component weights (exact for Gaussian mixtures via `E_p[r_m(X)] = w_m`).
-Up to D = 8, NRPT is the most accurate method on every target, from both starts.
-The largest gains over reversible PT are on Gaussian mixtures with random rotated
-covariances when all chains start in one mode: at D = 8 the error is 0.04–0.07 for NRPT,
-0.28–0.37 for reversible PT and 0.39–0.47 for untempered RWM. Reversible PT completes
-essentially no round trips at K = 128 (a random-walk index needs ~K² sweeps per trip).
-At D = 16 and D = 32 every method fails (error 0.2–0.8) and NRPT's advantage
-disappears: round trips drop to ~0.002 per sweep (D = 16) and 0 (D = 32).
+In this setup NRPT had the lowest median mode-weight error on every Gaussian
+mixture up to D = 8 (at D = 8, from a one-mode start: 0.04–0.07, against 0.28–0.37
+for reversible PT and 0.39–0.47 for untempered sampling). These results depend on
+the configuration: at D ≥ 16, with one random-walk step per sweep, NRPT completed
+almost no round trips and no method recovered the weights; on a unimodal Gaussian,
+untempered sampling was more efficient. The
+[benchmarks page](https://starostinv.github.io/nrptorch/benchmarks/) gives every setting, the throughput
+measurements, and the options (gradient-based explorers, more local steps, more
+temperatures, a better reference) that address each case.
 
-**Unimodal targets.** On a single Gaussian, untempered RWM with B·K chains wins
-by 20–40× in ESS per second: NRPT spends most evaluations away from the target.
-Tempering pays only when there are modes to cross.
+## References
 
-**Diagnostics can lie.** Untempered RWM started in one mode reports R-hat 1.00 and
-very high ESS while missing most of the mass (weight error 0.47–0.75). The
-benchmark therefore always reports accuracy against the truth, not only ESS/R-hat.
-
-![GPU throughput](https://raw.githubusercontent.com/StarostinV/nrptorch/main/docs/figures/fig_throughput.png)
-
-**Throughput.** On the GPU the time per sweep is nearly constant (1.7–2 ms) from
-8 to 16,384 states for a cheap density, i.e. extra temperatures and ladders are
-almost free until the density saturates the device. For such a cheap density the CPU
-is still faster at the sizes measured (0.7–1.3 ms up to 2,048 states); the GPU pays off
-for expensive densities: with a 3.2M-parameter MLP it stays flat up to ~2,048 states,
-where it is ~17× faster than the CPU. In a one-seed screen, ESS per
-second kept rising up to K = 256 temperatures — far beyond the CPU rule of thumb
-K ≈ 2Λ. Current overhead: eager PyTorch kernel launches (NRPT sweep 2.0 ms vs
-0.67 ms for plain RWM at 512 states); compilation is planned.
-
-**Where it fails.** A mixture with a narrow and a wide mode (entropic barrier),
-Neal's funnel and the Gaussian mixtures at D ≥ 16 defeat every method here (weight
-error 0.2–0.8; funnel mean error ≈ 0.7). Random-walk local moves cannot explore these
-geometries at the intermediate temperatures, and the swap scheme cannot compensate.
+- Swendsen, R. H. & Wang, J.-S. (1986). Replica Monte Carlo simulation of spin-glasses. *Phys. Rev. Lett.* 57, 2607–2609.
+- Geyer, C. J. (1991). Markov chain Monte Carlo maximum likelihood. *Computing Science and Statistics: Proc. 23rd Symposium on the Interface*, 156–163.
+- Hukushima, K. & Nemoto, K. (1996). Exchange Monte Carlo method and application to spin glass simulations. *J. Phys. Soc. Jpn.* 65, 1604–1608.
+- Okabe, T., Kawata, M., Okamoto, Y. & Mikami, M. (2001). Replica-exchange Monte Carlo method for the isobaric-isothermal ensemble. *Chem. Phys. Lett.* 335, 435–439.
+- Syed, S., Bouchard-Côté, A., Deligiannidis, G. & Doucet, A. (2022). Non-reversible parallel tempering: a scalable highly parallel MCMC scheme. *J. R. Stat. Soc. B* 84(2), 321–350. [doi:10.1111/rssb.12464](https://doi.org/10.1111/rssb.12464)
+- Surjanovic, N., Syed, S., Bouchard-Côté, A. & Campbell, T. (2022). Parallel tempering with a variational reference. *NeurIPS 35*. [arXiv:2206.00080](https://arxiv.org/abs/2206.00080)
+- Surjanovic, N., Biron-Lattes, M., Tiede, P., Syed, S., Campbell, T. & Bouchard-Côté, A. (2023). Pigeons.jl: distributed sampling from intractable distributions. [arXiv:2308.09769](https://arxiv.org/abs/2308.09769)
