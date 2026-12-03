@@ -197,6 +197,5 @@ with the caveat above. One line noting that the torchmcee methods moved here.
 Decided by the user, 3 Dec 2026: sampler name `Untempered`; DE tuning per move, with mixtures of
 separately tuned kernels (section 3a) as the general mechanism; ships in 0.2.0, not 0.1.0.
 
-Open:
-1. Walker axis across ladders (section 2) instead of the (B, K, W, D) axis sketched earlier — OK?
-2. Mixture selection unit: per row / per ensemble (proposed) vs one draw per call.
+Also decided (user, 3 Dec 2026): ensembles are blocks of W ladders (section 2); `Mixture` picks a
+move per row / per ensemble by default, with `select="call"` as an option. Design approved.
