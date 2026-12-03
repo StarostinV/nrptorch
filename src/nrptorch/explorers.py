@@ -44,6 +44,21 @@ def rwm_kernel(path: GeometricPath, x: Tensor, log_q: Tensor, score: Tensor, bet
     return x, log_q, score, accept, nonfinite
 
 
+def _tuning(obj, adapt: bool, target_accept):
+    """Per-explorer tuning flags: ``adapt=False`` keeps the step size fixed through warmup;
+    ``target_accept`` overrides the class default acceptance target."""
+    obj.adapt = bool(adapt)
+    if target_accept is not None:
+        if not 0 < target_accept < 1:
+            raise ValueError("0 < target_accept < 1")
+        obj.target_accept = float(target_accept)
+
+
+def _take_rows(rand: tuple, idx: Tensor) -> tuple:
+    """Randomness of the rows ``idx`` (tensors with a leading row axis; other entries shared)."""
+    return tuple(r[idx] if isinstance(r, Tensor) and r.dim() >= 1 else r for r in rand)
+
+
 class RandomWalkMH:
     """Batched Gaussian RWM. ``step_size`` is a scalar or a length-K sequence."""
 
@@ -54,8 +69,12 @@ class RandomWalkMH:
     def default_step(D: int) -> float:
         return 2.38 / D ** 0.5
 
-    def __init__(self, step_size: Union[float, Sequence[float], Tensor] = 0.1):
+    def __init__(self, step_size: Union[float, Sequence[float], Tensor] = 0.1, adapt: bool = True,
+                 target_accept=None):
         self.step_size = step_size
+        _tuning(self, adapt, target_accept)
+
+    take = staticmethod(_take_rows)
 
     def initial_step_size(self, K: int, device, dtype) -> Tensor:
         s = self.step_size
@@ -199,8 +218,11 @@ class MALA(_StepSizeMixin):
     name = "mala"
     target_accept = 0.574
 
-    def __init__(self, step_size=0.1):
+    def __init__(self, step_size=0.1, adapt: bool = True, target_accept=None):
         self.step_size = step_size
+        _tuning(self, adapt, target_accept)
+
+    take = staticmethod(_take_rows)
 
     @staticmethod
     def default_step(D: int) -> float:
@@ -227,10 +249,13 @@ class HMC(_StepSizeMixin):
     name = "hmc"
     target_accept = 0.8
 
-    def __init__(self, step_size=0.1, n_leapfrog=8, jitter=True):
+    def __init__(self, step_size=0.1, n_leapfrog=8, jitter=True, adapt: bool = True, target_accept=None):
         if n_leapfrog < 1:
             raise ValueError("n_leapfrog >= 1")
         self.step_size, self.n_leapfrog, self.jitter = step_size, n_leapfrog, jitter
+        _tuning(self, adapt, target_accept)
+
+    take = staticmethod(_take_rows)
 
     def default_step(self, D: int) -> float:
         return 1.0 / (self.n_leapfrog * D ** 0.25)

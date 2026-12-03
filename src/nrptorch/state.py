@@ -41,9 +41,13 @@ class Diagnostics:
     group_edge_rejection_sum: Tensor  # (G,K-1) float
     group_local_attempts: Tensor  # (G,K) int64
     group_local_accepts: Tensor  # (G,K) int64
+    # per local-kernel component (M = 1 for a single explorer; Mixture/Cycle: M components).
+    # attempts count the (row, local step) pairs on which the component ran.
+    component_local_attempts: Tensor  # (G,K,M) int64
+    component_local_accepts: Tensor  # (G,K,M) int64
 
     @staticmethod
-    def zeros(B: int, K: int, device, G: int = 1) -> "Diagnostics":
+    def zeros(B: int, K: int, device, G: int = 1, M: int = 1) -> "Diagnostics":
         i64 = dict(dtype=torch.int64, device=device)
         f = dict(dtype=accum_dtype(device), device=device)
         return Diagnostics(
@@ -63,6 +67,8 @@ class Diagnostics:
             group_edge_rejection_sum=torch.zeros(G, K - 1, **f),
             group_local_attempts=torch.zeros(G, K, **i64),
             group_local_accepts=torch.zeros(G, K, **i64),
+            component_local_attempts=torch.zeros(G, K, M, **i64),
+            component_local_accepts=torch.zeros(G, K, M, **i64),
         )
 
     def summary(self, exchange: str = "deo") -> dict:
@@ -100,6 +106,13 @@ class Diagnostics:
             round_trips_per_ladder=self.round_trips.cpu(),
             round_trip_rate=float(self.round_trips.sum()) / (n * B),
         )
+        M = self.component_local_attempts.shape[-1]
+        if M > 1:
+            ca = self.component_local_attempts.sum(0).double().cpu()  # (K,M)
+            out["component_local_accept_rate"] = torch.where(
+                ca > 0, self.component_local_accepts.sum(0).double().cpu() / ca.clamp(min=1),
+                torch.full_like(ca, float("nan")))
+            out["component_local_attempts"] = self.component_local_attempts.sum(0).cpu()
         G = self.group_edge_attempts.shape[0]
         if exchange == "deo" and torch.isfinite(r).all() and G == 1:
             out["predicted_round_trip_rate"] = float(1.0 / (2.0 + 2.0 * (r / (1 - r)).sum()))
@@ -126,7 +139,7 @@ class NRPTState:
     score: Tensor  # (B,K)
     replica_id: Tensor  # (B,K) int64
     betas: Tensor  # (K,), or (G,K) with G slot-parameter groups (ladder b in group b // (B/G))
-    step_size: Tensor  # (K,) or (G,K)
+    step_size: Tensor  # (K,) or (G,K); trailing component axis (..., M) for Mixture/Cycle
     precond_diag: Tensor  # (K,D) or (G,K,D): diagonal of the RWM proposal covariance
     parity: int  # exchange parity of the NEXT sweep (0 or 1)
     sweep_index: int
@@ -166,10 +179,10 @@ class NRPTState:
 
 
 def ladder_params(state: "NRPTState"):
-    """(B,K) betas, (B,K) step sizes, (B,K,D) preconditioners for every ladder."""
+    """(B,K) betas, (B,K) or (B,K,M) step sizes, (B,K,D) preconditioners for every ladder."""
     B, K, D = state.shape
     if not state.grouped:
-        return (state.betas.expand(B, K), state.step_size.expand(B, K),
+        return (state.betas.expand(B, K), state.step_size.expand(B, *state.step_size.shape),
                 state.precond_diag.expand(B, K, D))
     G = state.n_groups
     r = B // G
