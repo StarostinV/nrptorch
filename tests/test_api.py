@@ -140,7 +140,8 @@ def test_review_r1_api_fixes():
     # duplicate names rejected before sampling; bad counts rejected
     with pytest.raises(ValueError, match="distinct"):
         nrptorch.sample(ll, p2, names=["a", "a"])
-    for kw in (dict(n_ladders=0), dict(warmup=-1), dict(n_samples=0), dict(thin=10, n_samples=5)):
+    for kw in (dict(n_ladders=0), dict(warmup=-1), dict(n_samples=0), dict(thin=10, n_samples=5),
+               dict(n_samples=4.0), dict(n_ladders=2.0)):
         with pytest.raises(ValueError):
             nrptorch.sample(ll, p2, **kw)
 

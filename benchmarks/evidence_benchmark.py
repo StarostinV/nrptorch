@@ -145,9 +145,11 @@ def run_one(target, explorer, K, seed, B=16, warmup=2048, n=4000):
     rows = []
     for g, truth in enumerate(truths):
         pick = (lambda v: v) if G == 1 else (lambda v, g=g: float(v[g]))
+        d = res.diagnostics
+        rt = d["round_trip_rate"] if G == 1 else float(d["group_round_trip_rate"][g])
+        bar = d.get("barrier_estimate") if G == 1 else float(d["group_barrier_estimate"][g])
         row = dict(target=target, explorer=explorer, K=K, seed=seed, group=g, D=D, B=B, warmup=warmup,
-                   n=n, truth=truth, round_trip_rate=res.diagnostics["round_trip_rate"],
-                   barrier=res.diagnostics.get("barrier_estimate"),
+                   n=n, truth=truth, round_trip_rate=rt, barrier=bar,
                    support_mismatch=bool(pick(e.support_mismatch)) if G > 1 else bool(e.support_mismatch),
                    seconds=round(time.perf_counter() - t0, 2))
         for m in METHODS:

@@ -58,7 +58,8 @@ float32:
 * NaN scores make every estimate NaN.
 
 **Long runs in several calls.** `result.evidence_stats` holds the underlying
-statistics. `a.evidence_stats.merge(b.evidence_stats).result()` gives exactly
+statistics, including the run's layout (groups and ensembles).
+`a.evidence_stats.merge(b.evidence_stats).result()` gives exactly
 the estimates of one call over the same sweeps. `to_dict()` / `from_dict()`
 save the statistics with a checkpoint.
 

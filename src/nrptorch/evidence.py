@@ -47,9 +47,16 @@ NINF = float("-inf")
 class EvidenceAccumulator:
     """Per-(ladder, temperature) streaming statistics of the scores. Shapes: B ladders, K slots."""
 
-    def __init__(self, betas: Tensor):
-        """``betas``: (B, K) inverse temperatures of every ladder (frozen during sampling)."""
+    def __init__(self, betas: Tensor, n_groups: int = 1, unit_size: Optional[int] = None):
+        """``betas``: (B, K) inverse temperatures of every ladder (frozen during sampling).
+        ``n_groups`` / ``unit_size``: layout of the run (G contiguous groups of ladders; independent
+        units of ``unit_size`` consecutive ladders, i.e. ensembles), used by ``result()``."""
         self.betas = betas.detach().to(F64).clone()
+        self.n_groups = int(n_groups)
+        self.unit_size = int(unit_size) if unit_size else 1
+        B0 = self.betas.shape[0]
+        if B0 % self.n_groups or (B0 // self.n_groups) % self.unit_size:
+            raise ValueError("ladders must split into n_groups groups of whole units")
         B, K = self.betas.shape
         dev = self.betas.device
         z = lambda *s: torch.zeros(*s, dtype=F64, device=dev)  # noqa: E731
@@ -63,9 +70,9 @@ class EvidenceAccumulator:
         self.lse_r = torch.full((B, K - 1), NINF, dtype=F64, device=dev)  # log sum exp(-h s_{i+1})
 
     @classmethod
-    def from_state(cls, state) -> "EvidenceAccumulator":
+    def from_state(cls, state, unit_size: Optional[int] = None) -> "EvidenceAccumulator":
         from .state import ladder_params
-        return cls(ladder_params(state)[0])
+        return cls(ladder_params(state)[0], state.n_groups, unit_size)
 
     def update(self, scores: Tensor) -> None:
         """Add one sweep: ``scores`` (B, K), the cached score of every ladder and slot."""
@@ -91,9 +98,10 @@ class EvidenceAccumulator:
     def merge(self, other: "EvidenceAccumulator") -> "EvidenceAccumulator":
         """Statistics of both runs (same ladders and temperatures), e.g. consecutive ``sample``
         calls. Exact: Chan et al. combination of Welford moments, log-sum-exp of SS terms."""
-        if self.betas.shape != other.betas.shape or not torch.equal(self.betas, other.betas.to(self.betas)):
-            raise ValueError("cannot merge evidence statistics of different ladders/temperatures")
-        out = EvidenceAccumulator(self.betas)
+        if (self.betas.shape != other.betas.shape or not torch.equal(self.betas, other.betas.to(self.betas))
+                or (self.n_groups, self.unit_size) != (other.n_groups, other.unit_size)):
+            raise ValueError("cannot merge evidence statistics of different ladders, temperatures or layouts")
+        out = EvidenceAccumulator(self.betas, self.n_groups, self.unit_size)
         o = {k: (v.to(self.betas.device) if isinstance(v, Tensor) else v) for k, v in vars(other).items()}
         out.n = self.n + other.n
         out.n_ninf = self.n_ninf + o["n_ninf"]
@@ -109,22 +117,26 @@ class EvidenceAccumulator:
 
     @classmethod
     def from_dict(cls, d: dict, device=None) -> "EvidenceAccumulator":
-        out = cls(d["betas"].to(device) if device is not None else d["betas"])
+        out = cls(d["betas"].to(device) if device is not None else d["betas"],
+                  d.get("n_groups", 1), d.get("unit_size", 1))
         for k, v in d.items():
             setattr(out, k, v.to(out.betas.device) if isinstance(v, Tensor) else v)
         return out
 
-    def result(self, n_groups: int = 1, unit_size: Optional[int] = None) -> "EvidenceResult":
-        return evidence_result(self, n_groups, unit_size)
+    def result(self) -> "EvidenceResult":
+        """Estimates for the stored layout (groups, independent units)."""
+        return evidence_result(self)
 
 
 def _combine(na, ma, m2a, nb, mb, m2b):
-    """Chan et al. parallel combination of (count, mean, M2); counts may be zero."""
+    """Chan et al. parallel combination of (count, mean, M2). Empty operands are taken over
+    unchanged (no arithmetic with their placeholder means, which could overflow)."""
     n = na + nb
-    d = mb - ma
-    w = torch.where(n > 0, nb / n.clamp(min=1), torch.zeros_like(n))
-    mean = torch.where(n > 0, ma + d * w, torch.zeros_like(ma))
-    m2 = m2a + m2b + torch.where(n > 0, d * d * na * nb / n.clamp(min=1), torch.zeros_like(ma))
+    both = (na > 0) & (nb > 0)
+    d = torch.where(both, mb - ma, torch.zeros_like(ma))
+    mean = torch.where(na == 0, mb, torch.where(nb == 0, ma, ma + d * (nb / n.clamp(min=1))))
+    cross = torch.where(both, (d * d) * (na * nb / n.clamp(min=1)), torch.zeros_like(ma))
+    m2 = torch.where(na == 0, m2b, torch.where(nb == 0, m2a, m2a + m2b + cross))
     return n, mean, m2
 
 
@@ -157,83 +169,105 @@ class EvidenceResult:
 
 
 def _jackknife(theta_loo: Tensor) -> Tensor:
-    """Leave-one-out estimates (G, U) -> jackknife standard error (G,); NaN if U < 2."""
-    U = theta_loo.shape[1]
+    """Leave-one-out estimates (G, U) -> jackknife standard error (G,); NaN if U < 2 or any
+    leave-one-out estimate is not finite."""
+    G, U = theta_loo.shape
     if U < 2:
-        return torch.full(theta_loo.shape[:1], float("nan"), dtype=F64)
+        return torch.full((G,), float("nan"), dtype=F64, device=theta_loo.device)
     fin = torch.isfinite(theta_loo).all(1)
     m = theta_loo.mean(1, keepdim=True)
     se = ((U - 1) / U * ((theta_loo - m) ** 2).sum(1)).sqrt()
     return torch.where(fin, se, torch.full_like(se, float("nan")))
 
 
-def evidence_result(acc: EvidenceAccumulator, n_groups: int = 1,
-                    unit_size: Optional[int] = None) -> EvidenceResult:
+def _loo_logsumexp(x: Tensor) -> Tensor:
+    """x (G, U, E) -> log sum over all units except u, for every u: (G, U, E). Prefix and suffix
+    log-cumsum-exp, O(U) memory, no subtraction in the log domain."""
+    G, U, E = x.shape
+    ninf = torch.full((G, 1, E), NINF, dtype=x.dtype, device=x.device)
+    pre = torch.cat([ninf, torch.logcumsumexp(x, 1)[:, :-1]], 1)  # sum over units < u
+    suf = torch.cat([torch.logcumsumexp(x.flip(1), 1).flip(1)[:, 1:], ninf], 1)  # units > u
+    return torch.logaddexp(pre, suf)
+
+
+def evidence_result(acc: EvidenceAccumulator) -> EvidenceResult:
+    """Estimates for the accumulator's layout. Memory O(B K): leave-one-unit-out statistics
+    use prefix/suffix log-sum-exp (stepping stone) and centered sums (TI)."""
     B, K = acc.betas.shape
-    W = unit_size or 1
-    G = n_groups
+    W, G = acc.unit_size, acc.n_groups
     U = B // W
     Ug = U // G
     n = acc.n
+    dev = acc.betas.device
     cpu = lambda t: t.detach().cpu()  # noqa: E731
-    # ---- per-unit statistics (combine the W ladders of each unit)
-    def units(t):
+
+    def units(t):  # (B, ...) -> (G, Ug, W, ...)
         return t.view(G, Ug, W, *t.shape[1:])
 
+    # ---- per-unit sufficient statistics (W ladders combined)
     lse_f_u = torch.logsumexp(units(acc.lse_f), 2)  # (G, Ug, K-1)
     lse_r_u = torch.logsumexp(units(acc.lse_r), 2)
-    nf, mu, m2 = (units(acc.n_fin), units(acc.mean), units(acc.m2))
-    nf_u, mu_u, m2_u = nf.sum(2), (nf * mu).sum(2) / nf.sum(2).clamp(min=1), None
-    m2_u = (m2 + nf * (mu - mu_u[:, :, None]) ** 2).sum(2)  # (G, Ug, K)
+    nf, mu, m2 = units(acc.n_fin), units(acc.mean), units(acc.m2)
+    nf_u = nf.sum(2)  # (G, Ug, K)
+    mu_u = (nf * mu).sum(2) / nf_u.clamp(min=1)
+    m2_u = (m2 + nf * (mu - mu_u[:, :, None]) ** 2).sum(2)
     ninf_u = units(acc.n_ninf).sum(2)  # (G, Ug, K)
-    nan_any = bool(acc.n_nan.sum() > 0)
     betas = acc.betas.view(G, B // G, K)[:, 0]  # (G, K): ladders of a group share betas
     h = betas[:, 1:] - betas[:, :-1]  # (G, K-1)
     N_unit = n * W  # draws per slot per unit
 
-    def ss(lse, sign, keep):  # lse (G, M, K-1) summed over units in `keep` (G, M, Ug) mask
-        pooled = torch.logsumexp(lse[:, None] + torch.where(keep, 0.0, NINF)[..., None], 2)  # (G,M,K-1)
-        cnt = keep.sum(2).to(F64) * N_unit  # (G, M)
-        return sign * (pooled - torch.log(cnt)[..., None]).sum(-1)
+    # ---- stepping stone: full, per unit, leave-one-unit-out
+    def ss(lse_u, sign):
+        full = sign * (torch.logsumexp(lse_u, 1) - math.log(N_unit * Ug)).sum(-1)  # (G,)
+        per = sign * (lse_u - math.log(N_unit)).sum(-1)  # (G, Ug)
+        loo = (sign * (_loo_logsumexp(lse_u) - math.log(N_unit * max(Ug - 1, 1))).sum(-1)
+               if Ug >= 2 else None)
+        return full, per, loo
 
-    def ti(keep, corrected):
-        w = keep.to(F64)[..., None]  # (G, M, Ug, 1)
-        n_ = (w * nf_u[:, None]).sum(2)  # (G, M, K)
-        mean = (w * nf_u[:, None] * mu_u[:, None]).sum(2) / n_.clamp(min=1)
-        m2_ = (w * (m2_u[:, None] + nf_u[:, None] * (mu_u[:, None] - mean[:, :, None]) ** 2)).sum(2)
+    # ---- TI from centered sums: subsets = all units, one unit, all but one unit
+    c = (nf_u * mu_u).sum(1, keepdim=True) / nf_u.sum(1, keepdim=True).clamp(min=1)  # (G,1,K) center
+    a1 = nf_u * (mu_u - c)  # (G, Ug, K) sum of (x - c) per unit
+    q = m2_u + nf_u * (mu_u - c) ** 2  # sum of (x - c)^2 per unit
+
+    def moments(n_, a_, q_, ninf_):
+        mean = c[:, 0] if a_.dim() == 2 else c
+        mean = mean + a_ / n_.clamp(min=1)
+        m2_ = (q_ - a_ * a_ / n_.clamp(min=1)).clamp(min=0)
         var = m2_ / (n_ - 1).clamp(min=1)
-        ninf_any = (w * ninf_u[:, None]).sum(2) > 0  # (G, M, K)
-        mean = torch.where(ninf_any, torch.full_like(mean, NINF), mean)  # E[s] = -inf
-        hh = h[:, None]
+        mean = torch.where(ninf_ > 0, torch.full_like(mean, NINF), mean)  # E[s] = -inf
+        return mean, var
+
+    def ti(mean, var, corrected):
+        hh = h if mean.dim() == 2 else h[:, None]
         z = (hh * (mean[..., 1:] + mean[..., :-1]) / 2).sum(-1)
         if corrected:
             z = z - (hh ** 2 * (var[..., 1:] - var[..., :-1]) / 12).sum(-1)
-        return z, mean, var
+        return z
 
-    eye = torch.eye(Ug, dtype=torch.bool, device=acc.betas.device)
-    all_ = torch.ones(G, 1, Ug, dtype=torch.bool, device=acc.betas.device)
-    loo = (~eye)[None].expand(G, Ug, Ug)
-    one = eye[None].expand(G, Ug, Ug)  # each unit alone
-    out = {}
+    mean_full, var_full = moments(nf_u.sum(1), a1.sum(1), q.sum(1), ninf_u.sum(1))  # (G, K)
+    mean_one, var_one = moments(nf_u, a1, q, ninf_u)  # (G, Ug, K)
+    if Ug >= 2:
+        mean_loo, var_loo = moments(nf_u.sum(1, keepdim=True) - nf_u, a1.sum(1, keepdim=True) - a1,
+                                    q.sum(1, keepdim=True) - q, ninf_u.sum(1, keepdim=True) - ninf_u)
     est = {}
-    for name, fn in (("ss", lambda k: ss(lse_f_u, 1.0, k)),
-                     ("ss_reverse", lambda k: ss(lse_r_u, -1.0, k)),
-                     ("ti", lambda k: ti(k, False)[0]),
-                     ("ti_corrected", lambda k: ti(k, True)[0])):
-        full = fn(all_)[:, 0]  # (G,)
-        se = _jackknife(fn(loo)) if Ug >= 2 else torch.full((G,), float("nan"), dtype=F64)
-        est[name] = (full, se, fn(one).reshape(-1))
-    _, mean_g, var_g = ti(all_, False)
-    mismatch = (ninf_u[:, :, 0].sum(1) > 0)  # (G,) reference draws with zero target density
-    # reverse SS needs supp pi_0 ⊆ supp pi_1: unavailable under support mismatch
-    for i in ("ss_reverse",):
-        full, se, per = est[i]
-        bad = mismatch
-        est[i] = (torch.where(bad, torch.full_like(full, float("nan")), full),
-                  torch.where(bad, torch.full_like(se, float("nan")), se), per)
-    if nan_any:
-        est = {k: (torch.full_like(f, float("nan")), torch.full_like(s, float("nan")), p)
-               for k, (f, s, p) in est.items()}
+    for name, lse, sign in (("ss", lse_f_u, 1.0), ("ss_reverse", lse_r_u, -1.0)):
+        full, per, loo = ss(lse, sign)
+        se = _jackknife(loo) if loo is not None else torch.full((G,), float("nan"), dtype=F64, device=dev)
+        est[name] = [full, se, per]
+    for name, corr in (("ti", False), ("ti_corrected", True)):
+        full = ti(mean_full, var_full, corr)
+        se = (_jackknife(ti(mean_loo, var_loo, corr)) if Ug >= 2
+              else torch.full((G,), float("nan"), dtype=F64, device=dev))
+        est[name] = [full, se, ti(mean_one, var_one, corr)]
+    mismatch = ninf_u[:, :, 0].sum(1) > 0  # (G,) reference draws with zero target density
+    nan_ = torch.full((G,), float("nan"), dtype=F64, device=dev)
+    # reverse SS needs supp pi_0 ⊆ supp pi_1: unavailable under support mismatch (also per unit)
+    est["ss_reverse"][0] = torch.where(mismatch, nan_, est["ss_reverse"][0])
+    est["ss_reverse"][1] = torch.where(mismatch, nan_, est["ss_reverse"][1])
+    est["ss_reverse"][2] = torch.where(mismatch[:, None], nan_[:, None], est["ss_reverse"][2])
+    if bool(acc.n_nan.sum() > 0):  # broken density: no estimate is meaningful
+        est = {k: [torch.full_like(f, float("nan")), torch.full_like(se, float("nan")),
+                   torch.full_like(p, float("nan"))] for k, (f, se, p) in est.items()}
 
     def scal(t):
         t = cpu(t)
@@ -245,8 +279,8 @@ def evidence_result(acc: EvidenceAccumulator, n_groups: int = 1,
         log_z_ss_reverse=scal(est["ss_reverse"][0]), mcse_ss_reverse=scal(est["ss_reverse"][1]),
         log_z_ti=scal(est["ti"][0]), mcse_ti=scal(est["ti"][1]),
         log_z_ti_corrected=scal(est["ti_corrected"][0]), mcse_ti_corrected=scal(est["ti_corrected"][1]),
-        betas=cpu(betas), score_mean=cpu(mean_g[:, 0]), score_var=cpu(var_g[:, 0]),
+        betas=cpu(betas), score_mean=cpu(mean_full), score_var=cpu(var_full),
         support_mismatch=(bool(mismatch[0]) if G == 1 else cpu(mismatch)),
         n_nonfinite_scores=int(acc.n_nan.sum()), n_sweeps=n, n_units=Ug,
-        log_z_units={k: cpu(v[2]) for k, v in est.items()},
+        log_z_units={k: cpu(v[2]).reshape(-1) for k, v in est.items()},
     )

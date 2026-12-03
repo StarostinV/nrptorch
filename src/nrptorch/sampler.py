@@ -416,7 +416,7 @@ class NRPT:
         S = (i0 + n_sweeps) // thin - i0 // thin
         out = torch.empty(S, B, D, dtype=self.dtype, device=store_device or self.device)
         before = state.diagnostics
-        ev = EvidenceAccumulator.from_state(state)
+        ev = EvidenceAccumulator.from_state(state, self.W)
         s = 0
         for _ in range(n_sweeps):
             state = self.sweep(state)
@@ -428,7 +428,7 @@ class NRPT:
         diag = _diff_diagnostics(state.diagnostics, before).summary(self.exchange)
         return SampleResult(samples=out, state=state, diagnostics=diag,
                             ensemble_size=self.W, n_groups=self.G,
-                            evidence=ev.result(self.G, self.W) if n_sweeps > 0 else None,
+                            evidence=ev.result() if n_sweeps > 0 else None,
                             evidence_stats=ev)
 
     def reset_diagnostics(self, state: NRPTState) -> NRPTState:

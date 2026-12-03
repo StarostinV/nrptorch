@@ -8,6 +8,7 @@ report. Nothing here changes the algorithm; for full control use the classes dir
 from __future__ import annotations
 
 import math
+import numbers
 import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence, Union
@@ -293,9 +294,10 @@ def sample(log_likelihood: Optional[Callable[[Tensor], Tensor]] = None,
     """
     for name_, v, lo in (("n_samples", n_samples, 1), ("warmup", warmup, 0), ("thin", thin, 1),
                          ("n_temperatures", n_temperatures, 2), ("n_local_steps", n_local_steps, 1)):
-        if int(v) != v or v < lo:
+        if isinstance(v, bool) or not isinstance(v, numbers.Integral) or v < lo:
             raise ValueError(f"{name_} must be an integer >= {lo}, got {v!r}")
-    if n_ladders is not None and n_ladders < 1:
+    if n_ladders is not None and (isinstance(n_ladders, bool) or not isinstance(n_ladders, numbers.Integral)
+                                  or n_ladders < 1):
         raise ValueError(f"n_ladders must be >= 1, got {n_ladders!r}")
     if thin > n_samples:
         raise ValueError("thin > n_samples would keep no draws")

@@ -139,10 +139,10 @@ def test_mcse_is_calibrated_on_iid_scores():
     betas = torch.tensor([0.0, 0.05, 0.15, 0.35, 0.65, 1.0], dtype=F64)
     m = torch.tensor([-6.0, -3.0, -2.0, -1.5, -1.2, -1.0], dtype=F64)
     sd = torch.tensor([2.0, 1.5, 1.0, 0.8, 0.7, 0.6], dtype=F64)
-    acc = EvidenceAccumulator(betas.expand(R * L, K))
+    acc = EvidenceAccumulator(betas.expand(R * L, K), n_groups=R)
     for _ in range(n):
         acc.update(m + sd * torch.randn(R * L, K, generator=g, dtype=F64))
-    e = acc.result(n_groups=R)
+    e = acc.result()
     h = betas.diff()
     v = sd ** 2
     truth = dict(ss=(h * m[:-1] + h ** 2 * v[:-1] / 2).sum(),
@@ -205,3 +205,66 @@ def test_units_are_ensembles():
     assert e.n_units == 4 and e.log_z_units["ss"].shape == (4,)
     assert abs(float(e.log_z_units["ss"].mean()) - e.log_z) < 0.5
     assert abs(e.log_z - TRUTH) < 0.5
+
+
+def _subset(acc, rows):
+    """Accumulator restricted to some ladders (one group, units of the same size)."""
+    out = EvidenceAccumulator(acc.betas[rows], 1, acc.unit_size)
+    out.n = acc.n
+    for k in ("n_fin", "n_ninf", "n_nan", "mean", "m2", "lse_f", "lse_r"):
+        setattr(out, k, getattr(acc, k)[rows].clone())
+    return out
+
+
+def test_leave_one_out_matches_brute_force_oracle():
+    """The O(U) leave-one-unit-out statistics (prefix/suffix log-sum-exp; centered sums) equal a
+    brute-force jackknife that recomputes each estimate on the remaining units, per group, with
+    ensembles (W = 2) and a -inf score in one unit at an inner slot."""
+    g = torch.Generator().manual_seed(1)
+    G, Ug, W, K = 2, 5, 2, 5
+    B = G * Ug * W
+    betas = torch.tensor([0.0, 0.1, 0.3, 0.6, 1.0], dtype=F64).expand(B, K)
+    acc = EvidenceAccumulator(betas, G, W)
+    for t in range(30):
+        s = torch.randn(B, K, generator=g, dtype=F64) * 2 - 3 + torch.arange(B, dtype=F64)[:, None] * 0.05
+        acc.update(s)
+    e = acc.result()
+    for grp in range(G):
+        units = [list(range((grp * Ug + u) * W, (grp * Ug + u + 1) * W)) for u in range(Ug)]
+        full = _subset(acc, sum(units, [])).result()
+        for m in METHODS:
+            assert abs(getattr(full, "log_z_" + m) - float(getattr(e, "log_z_" + m)[grp])) < 1e-10
+            loo = torch.tensor([getattr(_subset(acc, sum(units[:u] + units[u + 1:], [])).result(), "log_z_" + m)
+                                for u in range(Ug)], dtype=F64)
+            se = math.sqrt((Ug - 1) / Ug * float(((loo - loo.mean()) ** 2).sum()))
+            assert abs(se - float(getattr(e, "mcse_" + m)[grp])) < 1e-10, m
+            one = torch.tensor([getattr(_subset(acc, units[u]).result(), "log_z_" + m) for u in range(Ug)])
+            assert torch.allclose(one, e.log_z_units[m][grp * Ug:(grp + 1) * Ug].float(), atol=1e-6)
+
+
+def test_finalization_memory_is_linear_in_units():
+    acc = EvidenceAccumulator(torch.linspace(0, 1, 32, dtype=F64).expand(8192, 32))
+    acc.update(torch.zeros(8192, 32, dtype=F64))
+    e = acc.result()  # a (U, U, K) intermediate would need ~16 GiB here
+    assert e.n_units == 8192 and e.mcse < 1e-9  # constant scores: zero up to rounding
+
+
+def test_review_r2_edge_cases():
+    # per-unit reverse estimates are masked under support mismatch, like the pooled one
+    acc = EvidenceAccumulator(torch.tensor([[0.0, 1.0]] * 4, dtype=F64))
+    acc.update(torch.tensor([[float("-inf"), 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], dtype=F64))
+    e = acc.result()
+    assert e.support_mismatch and torch.isnan(e.log_z_units["ss_reverse"]).all()
+    # merged accumulators keep their layout: two groups with constant scores 0 and 2
+    b = torch.tensor([[0.0, 1.0]] * 4, dtype=F64)
+    a1, a2 = EvidenceAccumulator(b, n_groups=2), EvidenceAccumulator(b, n_groups=2)
+    for a in (a1, a2):
+        a.update(torch.tensor([[0.0, 0.0]] * 2 + [[2.0, 2.0]] * 2, dtype=F64))
+    assert torch.allclose(a1.merge(a2).result().log_z, torch.tensor([0.0, 2.0], dtype=F64))
+    with pytest.raises(ValueError):
+        a1.merge(EvidenceAccumulator(b, n_groups=1))
+    # merging with an empty accumulator at extreme finite scores keeps M2 exact
+    big = EvidenceAccumulator(torch.tensor([[0.0, 1.0]], dtype=F64))
+    big.update(torch.tensor([[1e155, 1e155]], dtype=F64))
+    merged = big.merge(EvidenceAccumulator(torch.tensor([[0.0, 1.0]], dtype=F64)))
+    assert torch.equal(merged.m2, big.m2) and torch.equal(merged.mean, big.mean)
