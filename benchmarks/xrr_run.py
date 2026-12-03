@@ -39,11 +39,24 @@ sys.path.insert(0, str(Path(__file__).parent))
 import ensemble as EN  # noqa: E402
 import xrr as X  # noqa: E402
 
-from nrptorch import NRPT, AdaptationConfig, RandomWalkMH  # noqa: E402
+from nrptorch import HMC, MALA, NRPT, AdaptationConfig, RandomWalkMH  # noqa: E402
 from nrptorch import diagnostics as dg  # noqa: E402
 from nrptorch.explorers import rwm_kernel  # noqa: E402
 
 LADDERS, TEMPS, WALKERS = 4, 32, 128
+
+
+def make_explorer(name: str, NS: int, n_leapfrog: int = 4):
+    """Local kernel with its default initial step (adapted during warmup)."""
+    if name == "rwm":
+        return RandomWalkMH(2.38 / math.sqrt(NS))
+    if name == "mala":
+        return MALA(MALA.default_step(NS))
+    if name == "hmc":
+        h = HMC(1.0, n_leapfrog=n_leapfrog)
+        h.step_size = h.default_step(NS)
+        return h
+    raise ValueError(name)
 KEEP = 4096  # NPE samples per curve (MCMC methods keep 4 whole chains x n/thin draws)
 
 
@@ -100,10 +113,10 @@ class Best:
         return c2.cpu().numpy(), self.z.cpu().numpy()
 
 
-def run_pt(pr, exchange, warmup, n, thin, seed):
+def run_pt(pr, exchange, warmup, n, thin, seed, explorer="rwm", n_leapfrog=4):
     from nrptorch.sampler import _diff_diagnostics
     G, NS = pr.G, pr.NS
-    s = NRPT(pr.path(), RandomWalkMH(2.38 / math.sqrt(NS)), n_temperatures=TEMPS,
+    s = NRPT(pr.path(), make_explorer(explorer, NS, n_leapfrog), n_temperatures=TEMPS,
              n_ladders=LADDERS * G, n_groups=G, exchange=exchange, device=DEV,
              dtype=torch.float32, seed=seed)
     sync(); t0 = time.perf_counter()
@@ -132,11 +145,14 @@ def run_pt(pr, exchange, warmup, n, thin, seed):
     return x, t1 - t0, t2 - t1, extra, best_cold, best_any
 
 
-def run_rwm(pr, warmup, n, thin, seed, cfg=AdaptationConfig()):
-    """Untempered RWM on the posterior (prior x likelihood), WALKERS chains per curve,
-    step size (Robbins-Monro) and diagonal preconditioner adapted per curve with the
-    NRPT round scheme (no schedule). Chains 0-3 of each curve are retained."""
+def run_rwm(pr, warmup, n, thin, seed, cfg=AdaptationConfig(), explorer="rwm", n_leapfrog=4):
+    """Untempered chains of one local kernel (RWM, MALA or HMC) on the posterior (prior x
+    likelihood), WALKERS chains per curve, step size (Robbins-Monro towards the kernel's
+    target acceptance) and diagonal preconditioner adapted per curve with the NRPT round
+    scheme (no schedule). Chains 0-3 of each curve are retained."""
     G, NS, W = pr.G, pr.NS, WALKERS
+    ex = make_explorer(explorer, NS, n_leapfrog)
+    target = cfg.target_accept if cfg.target_accept is not None else ex.target_accept
     dev, dt = DEV, torch.float32
     gen = torch.Generator(device=dev).manual_seed(seed)
     grp = torch.arange(G, device=dev).repeat_interleave(W)
@@ -146,14 +162,12 @@ def run_rwm(pr, warmup, n, thin, seed, cfg=AdaptationConfig()):
     lq, sc = path.components(x, grp)
     nf_init = int((torch.isnan(sc) | (sc == float("inf"))).sum())
     beta = torch.ones(G * W, device=dev, dtype=dt)
-    log_step = torch.full((G,), math.log(2.38 / math.sqrt(NS)), device=dev, dtype=dt)
+    log_step = torch.full((G,), math.log(ex.default_step(NS)), device=dev, dtype=dt)
     pre = torch.ones(G, NS, device=dev, dtype=dt)
 
     def step(x, lq, sc):
-        z = torch.randn(G * W, NS, generator=gen, device=dev, dtype=dt)
-        lu = torch.log(torch.rand(G * W, generator=gen, device=dev, dtype=dt))
-        return rwm_kernel(path, x, lq, sc, beta, log_step.exp().repeat_interleave(W),
-                          pre.repeat_interleave(W, 0), z, lu, grp)
+        return ex.kernel(path, x, lq, sc, beta, log_step.exp().repeat_interleave(W),
+                         pre.repeat_interleave(W, 0), ex.draw(G * W, NS, gen, dev, dt), grp)
 
     bad_w = torch.zeros((), device=dev, dtype=torch.int64)
     bad_s = torch.zeros((), device=dev, dtype=torch.int64)
@@ -170,7 +184,7 @@ def run_rwm(pr, warmup, n, thin, seed, cfg=AdaptationConfig()):
                 bad_w += b.sum()
                 gamma = cfg.rm_scale / (i + 1) ** cfg.rm_kappa
                 a = acc.view(G, W).to(dt).mean(1)
-                log_step = (log_step + gamma * (a - cfg.target_accept)).clamp(math.log(cfg.min_step),
+                log_step = (log_step + gamma * (a - target)).clamp(math.log(cfg.min_step),
                                                                              math.log(cfg.max_step))
                 if i >= nd:
                     xd = x.double().view(G, W, NS)
@@ -180,7 +194,7 @@ def run_rwm(pr, warmup, n, thin, seed, cfg=AdaptationConfig()):
                 var = (s2 / cnt - mean ** 2).clamp(min=0) * cnt / (cnt - 1)
                 w = cnt / (cnt + cfg.precond_prior_n)
                 pre = (w * var + (1 - w) * cfg.precond_floor).clamp(min=cfg.precond_floor).to(dt)
-                log_step = torch.full_like(log_step, math.log(2.38 / math.sqrt(NS)))
+                log_step = torch.full_like(log_step, math.log(ex.default_step(NS)))
         sync(); t1 = time.perf_counter()
         out = torch.empty(n // thin, G, LADDERS, NS, device=dev, dtype=dt)
         nacc = torch.zeros((), device=dev, dtype=torch.int64)
@@ -303,6 +317,14 @@ def per_curve_diagnostics(x):
     return ess, rh
 
 
+def to_cube(pr, z):
+    """Sampler coordinates (..., NS) -> layercount cube coordinates logit(u), float64."""
+    shp = z.shape
+    flat = torch.as_tensor(z).reshape(-1, shp[-1]).to(pr.q.device)
+    u = torch.cat([pr.z_to_u(c) for c in flat.split(65536)])
+    return torch.logit(u.clamp(1e-12, 1 - 1e-12)).reshape(shp).cpu()
+
+
 def provenance():
     root = Path(__file__).resolve().parent.parent
     commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=root, text=True).strip()
@@ -316,14 +338,18 @@ def run(a):
     data = curve_set(a.K, a.set, a.n_curves)
     global DEV
     DEV = a.device
-    pr = X.XRRProblem(a.K, data["q"], data["y"], data["s"], device=DEV, dtype=torch.float32)
+    pr = X.XRRProblem(a.K, data["q"], data["y"], data["s"], device=DEV, dtype=torch.float32,
+                      sld_param=a.sld_param)
     if DEV.startswith("cuda"):
         torch.cuda.reset_peak_memory_stats(DEV)
+    if a.explorer != "rwm" and a.method not in ("nrpt", "rpt", "rwm"):
+        raise ValueError("--explorer applies to nrpt, rpt and rwm only")
     if a.method in ("nrpt", "rpt"):
         x, tw, ts, extra, b_cold, b_any = run_pt(pr, "deo" if a.method == "nrpt" else "reversible",
-                                                 a.warmup, a.n, a.thin, a.seed)
+                                                 a.warmup, a.n, a.thin, a.seed, a.explorer, a.n_leapfrog)
     elif a.method == "rwm":
-        x, tw, ts, extra, b_cold, b_any = run_rwm(pr, a.warmup, a.n, a.thin, a.seed)
+        x, tw, ts, extra, b_cold, b_any = run_rwm(pr, a.warmup, a.n, a.thin, a.seed,
+                                                  explorer=a.explorer, n_leapfrog=a.n_leapfrog)
     elif a.method == "ensemble":
         x, tw, ts, extra, b_cold, b_any = run_ensemble(pr, a.warmup, a.n, a.thin, a.seed, move="stretch")
     elif a.method == "de":
@@ -332,15 +358,23 @@ def run(a):
         x, tw, ts, extra, b_cold, b_any = run_npe(pr, data, a.seed)
     else:
         raise ValueError(a.method)
-    ess, rh = per_curve_diagnostics(x) if x.shape[1] > 1 else (np.full(pr.G, np.nan),) * 2
-    draws = x.cpu().numpy().astype(np.float32)  # (G, chains, S, NS)
     c2_cold, z_cold = b_cold.chi2(pr)
     c2_any, z_any = b_any.chi2(pr) if b_any is not None else (c2_cold, z_cold)
+    # store everything in layercount cube coordinates z = logit(u), whatever the sampler's
+    # parametrization, so analysis and z_true (cube) agree
+    x = to_cube(pr, x)
+    z_cold = to_cube(pr, torch.as_tensor(z_cold)).numpy()
+    z_any = to_cube(pr, torch.as_tensor(z_any)).numpy()
+    ess, rh = per_curve_diagnostics(x) if x.shape[1] > 1 else (np.full(pr.G, np.nan),) * 2
+    draws = x.cpu().numpy().astype(np.float32)  # (G, chains, S, NS)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    tag = f"K{a.K}_{a.set}_{a.method}_n{a.n_curves}_s{a.seed}"
+    variant = "" if (a.explorer == "rwm" and a.sld_param == "cube") else f"_{a.explorer}_{a.sld_param}"
+    tag = f"K{a.K}_{a.set}_{a.method}{variant}_n{a.n_curves}_s{a.seed}"
     mcmc = a.method != "npe"
-    meta = dict(K=a.K, set=a.set, method=a.method, n_curves=a.n_curves, seed=a.seed,
+    meta = dict(K=a.K, set=a.set, method=a.method, explorer=a.explorer, sld_param=a.sld_param,
+                n_leapfrog=a.n_leapfrog if a.explorer == "hmc" else None,
+                n_curves=a.n_curves, seed=a.seed,
                 warmup=a.warmup if mcmc else None, n=a.n if mcmc else None, thin=a.thin if mcmc else None,
                 t_warmup=tw, t_sample=ts, evals_per_sweep_per_curve=128 if mcmc else None, device=DEV,
                 peak_mem_mb=(torch.cuda.max_memory_allocated(DEV) / 2 ** 20 if DEV.startswith("cuda") else None),
@@ -367,5 +401,8 @@ if __name__ == "__main__":
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="results/xrr")
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--explorer", default="rwm", choices=["rwm", "mala", "hmc"])
+    ap.add_argument("--n-leapfrog", type=int, default=4)
+    ap.add_argument("--sld-param", default="cube", choices=["cube", "gap"])
     args = ap.parse_args()
     run(args)

@@ -86,7 +86,18 @@ def _ell_and_grad(path: GeometricPath, x: Tensor, beta: Tensor, group=None):
     Gradients are recomputed (not cached, design decision 3 Dec 2026): one autograd call
     on a detached copy inside enable_grad, so the sampler's no-grad orchestration keeps no
     graph. Returns detached (log_q, score, ell, grad, grad_ok); grad is zeroed where it or
-    ell is not finite (grad_ok False there)."""
+    ell is not finite (grad_ok False there). With path.grad_chunk set, rows are processed in
+    chunks (exact for batch-separable targets; bounds autograd memory)."""
+    chunk = getattr(path, "grad_chunk", None)
+    if chunk is not None and x.shape[0] > chunk:
+        parts = [_ell_and_grad_one(path, xc, bc, None if group is None else gc)
+                 for xc, bc, gc in zip(x.split(chunk), beta.split(chunk),
+                                       (group.split(chunk) if group is not None else [None] * len(x.split(chunk))))]
+        return tuple(torch.cat(t) for t in zip(*parts))
+    return _ell_and_grad_one(path, x, beta, group)
+
+
+def _ell_and_grad_one(path: GeometricPath, x: Tensor, beta: Tensor, group=None):
     with torch.enable_grad():
         xg = x.detach().requires_grad_(True)
         lq, sc = path.components(xg, group)

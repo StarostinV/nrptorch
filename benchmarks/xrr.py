@@ -269,10 +269,10 @@ class XRRProblem:
         ll = -0.5 * self.chi2(z, group) + self._log_norm.double()[group]
         return ll.to(z.dtype)
 
-    def path(self):
+    def path(self, grad_chunk: int | None = 2048):
         from nrptorch import GeometricPath
         return GeometricPath(self.log_reference, self.sample_reference,
-                             log_likelihood=self.log_likelihood, grouped=True)
+                             log_likelihood=self.log_likelihood, grouped=True, grad_chunk=grad_chunk)
 
 
 def simulate_curves(K: int, n: int, seed: int):

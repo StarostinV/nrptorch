@@ -64,10 +64,14 @@ class GeometricPath:
         log_likelihood: Optional[LogDensity] = None,
         log_target: Optional[LogDensity] = None,
         grouped: bool = False,
+        grad_chunk: Optional[int] = None,
     ):
         if (log_likelihood is None) == (log_target is None):
             raise ValueError("pass exactly one of log_likelihood or log_target")
         self.grouped = grouped
+        # gradient explorers evaluate rows in chunks of this size (each chunk's graph is freed
+        # before the next); exact for batch-separable targets, bounds autograd memory
+        self.grad_chunk = grad_chunk
         self._log_reference = log_reference
         self._sample_reference = sample_reference
         self._log_likelihood = log_likelihood

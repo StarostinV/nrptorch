@@ -282,3 +282,15 @@ def test_mala_reports_invalid_current_gradient():
     out = mala_kernel(path, x, lq, sc, one, one * 0.5, torch.ones(4, 1, dtype=F64),
                       torch.randn(4, 1, dtype=F64), torch.full((4,), float("-inf"), dtype=F64))
     assert out[4].all() and not out[3].any()
+
+
+def test_grad_chunking_is_exact():
+    path, _ = banana_path()
+    g = torch.Generator().manual_seed(11)
+    x = torch.randn(1000, 2, generator=g, dtype=F64)
+    beta = torch.rand(1000, generator=g, dtype=F64)
+    full = _ell_and_grad(path, x, beta)
+    path.grad_chunk = 37
+    chunked = _ell_and_grad(path, x, beta)
+    for a, b in zip(full, chunked):
+        assert torch.equal(a, b)

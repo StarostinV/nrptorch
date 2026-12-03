@@ -250,8 +250,8 @@ def main(root):
     report = {}
     by_set = {}
     for tag, (meta, d) in runs.items():
-        by_set.setdefault((meta["K"], meta["set"]), []).append(tag)
-    for (K, cset), tags in sorted(by_set.items()):
+        by_set.setdefault((meta["K"], meta["set"], meta["n_curves"]), []).append(tag)
+    for (K, cset, _n), tags in sorted(by_set.items()):
         check_cohort(runs, tags)
         d0 = runs[tags[0]][1]
         data = {k: d0[k] for k in ("q", "y", "s", "z_true", "idx")}
