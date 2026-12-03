@@ -5,7 +5,8 @@ set per call; all curves of the set are sampled in one grouped run.
         --K 4 --set cal --method nrpt --n-curves 300 --out results/xrr
 
 Budget per curve and sweep: 128 likelihood evaluations for every method
-(NRPT/RPT: 4 ladders x 32 temperatures; RWM: 128 chains; ensemble: 128 walkers).
+(NRPT/RPT: 4 ladders x 32 temperatures; RWM: 128 chains; ensemble (stretch move) and de
+(differential-evolution MCMC): 128 walkers).
 Warmup 4096 sweeps (adaptive for NRPT/RPT/RWM; burn-in for the ensemble), then
 8192 production sweeps keeping every 8th -> 1024 per chain. Saved per curve:
 4 whole chains x 1024 draws (NRPT/RPT: the 4 ladders' cold slots; RWM: chains 0-3;
@@ -196,7 +197,10 @@ def run_rwm(pr, warmup, n, thin, seed, cfg=AdaptationConfig()):
                                       nonfinite_sample=int(bad_s), accept=float(nacc) / (n * G * W)), best, None
 
 
-def run_ensemble(pr, warmup, n, thin, seed):
+def run_ensemble(pr, warmup, n, thin, seed, move="stretch"):
+    """Batched affine-invariant ensemble (move='stretch', emcee/torchemcee StretchMove) or
+    differential-evolution MCMC (move='de', torchemcee DEMove), WALKERS walkers per curve."""
+    step_fn, draw_fn = ((EN.stretch_step, EN.draw) if move == "stretch" else (EN.de_step, EN.draw_de))
     G, NS, W = pr.G, pr.NS, WALKERS
     dev, dt = DEV, torch.float32
     gen = torch.Generator(device=dev).manual_seed(seed)
@@ -213,7 +217,7 @@ def run_ensemble(pr, warmup, n, thin, seed):
         nf_init = int((torch.isnan(logp) | (logp == float("inf"))).sum())
         bad_w = torch.zeros((), device=dev, dtype=torch.int64)
         for _ in range(warmup):
-            coords, logp, _, b = EN.stretch_step(coords, logp, lp, EN.draw(G, W, gen, dev, dt), group=group)
+            coords, logp, _, b = step_fn(coords, logp, lp, draw_fn(G, W, gen, dev, dt), group=group)
             bad_w += b
         sync(); t1 = time.perf_counter()
         out = torch.empty(n // thin, G, LADDERS, NS, device=dev, dtype=dt)
@@ -221,7 +225,7 @@ def run_ensemble(pr, warmup, n, thin, seed):
         bad_s = torch.zeros((), device=dev, dtype=torch.int64)
         best = Best(G, NS, dev)
         for i in range(n):
-            coords, logp, acc, b = EN.stretch_step(coords, logp, lp, EN.draw(G, W, gen, dev, dt), group=group)
+            coords, logp, acc, b = step_fn(coords, logp, lp, draw_fn(G, W, gen, dev, dt), group=group)
             nacc += acc.sum(); bad_s += b
             # log-likelihood of the current walkers = log posterior - log prior (no extra
             # likelihood evaluation)
@@ -321,7 +325,9 @@ def run(a):
     elif a.method == "rwm":
         x, tw, ts, extra, b_cold, b_any = run_rwm(pr, a.warmup, a.n, a.thin, a.seed)
     elif a.method == "ensemble":
-        x, tw, ts, extra, b_cold, b_any = run_ensemble(pr, a.warmup, a.n, a.thin, a.seed)
+        x, tw, ts, extra, b_cold, b_any = run_ensemble(pr, a.warmup, a.n, a.thin, a.seed, move="stretch")
+    elif a.method == "de":
+        x, tw, ts, extra, b_cold, b_any = run_ensemble(pr, a.warmup, a.n, a.thin, a.seed, move="de")
     elif a.method == "npe":
         x, tw, ts, extra, b_cold, b_any = run_npe(pr, data, a.seed)
     else:
@@ -353,7 +359,7 @@ if __name__ == "__main__":
     ap.add_argument("cmd", choices=["run"])
     ap.add_argument("--K", type=int, required=True)
     ap.add_argument("--set", default="cal", choices=["cal", "sel"])
-    ap.add_argument("--method", required=True, choices=["nrpt", "rpt", "rwm", "ensemble", "npe"])
+    ap.add_argument("--method", required=True, choices=["nrpt", "rpt", "rwm", "ensemble", "de", "npe"])
     ap.add_argument("--n-curves", type=int, default=300)
     ap.add_argument("--warmup", type=int, default=4096)
     ap.add_argument("--n", type=int, default=8192)

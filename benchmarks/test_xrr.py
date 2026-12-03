@@ -158,7 +158,8 @@ def test_mixed_precision_matches_float64_in_tails(K):
     Bound where it matters (states within 50 log units of the curve's best): < 0.05;
     everywhere: < 0.5 absolute (measured 3 Dec 2026: <= 0.041 and <= 0.44)."""
     d = X.simulate_curves(K, 4, seed=70 + K) if K != 4 else X.load_npe_testset(4)
-    p32 = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=torch.float32)
+    p32 = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=torch.float32,
+                       kernel_dtype=torch.float32)  # the float32-kernel option
     p64 = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=F64)
     g = torch.Generator().manual_seed(K)
     NS = p32.NS
@@ -240,8 +241,8 @@ def test_parratt_kernel_matches_panpe_abeles(K):
     d = X.simulate_curves(K, 3, seed=90 + K) if K != 4 else X.load_npe_testset(3)
     g = torch.Generator().manual_seed(K)
     for dt, rtol in ((F64, 1e-9), (torch.float32, 2e-3)):
-        par = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=dt, kernel="parratt")
-        abl = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=dt, kernel="abeles")
+        par = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=dt, kernel="parratt", kernel_dtype=dt)
+        abl = X.XRRProblem(K, d["q"], d["y"], d["s"], device="cpu", dtype=dt, kernel="abeles", kernel_dtype=dt)
         z = par.sample_reference(500, generator=g, device="cpu", dtype=F64)
         Rp, Ra = par.curves(z).double(), abl.curves(z).double()
         torch.testing.assert_close(Rp, Ra, rtol=rtol, atol=1e-12)
@@ -252,7 +253,7 @@ def test_parratt_is_finite_at_the_critical_edge(dt):
     """codex's case (K = 1, standard grid, float32: the slab's kz = 0 at q = 0.02) and an
     exact-critical float64 point: finite, and equal to the limit from either side."""
     q = np.linspace(0.01, 0.30, 117)
-    pr = X.XRRProblem(1, q, np.ones((1, 117)), np.ones(1) * 0.1, device="cpu", dtype=dt)
+    pr = X.XRRProblem(1, q, np.ones((1, 117)), np.ones(1) * 0.1, device="cpu", dtype=dt, kernel_dtype=dt)
     z = torch.tensor([[0, -1.4129152297973633, 0, 0]], dtype=dt)
     R = pr.curves(z)
     assert torch.isfinite(R).all()
@@ -266,3 +267,62 @@ def test_parratt_is_finite_at_the_critical_edge(dt):
         if drho == 0.0:
             r0 = r
     assert abs(float(r - r0)) < 1e-6
+
+
+def test_default_kernel_is_float64_and_chunking_is_exact():
+    d = X.load_npe_testset(3)
+    p32 = X.XRRProblem(4, d["q"], d["y"], d["s"], device="cpu", dtype=torch.float32, chunk=7)
+    p64 = X.XRRProblem(4, d["q"], d["y"], d["s"], device="cpu", dtype=F64, kernel_dtype=F64, chunk=10_000)
+    g = torch.Generator().manual_seed(0)
+    z = p64.sample_reference(50, generator=g, device="cpu", dtype=F64)
+    grp = torch.arange(3).repeat_interleave(17)[:50]
+    # same float32 states, float64 kernel in both: chunked vs unchunked agree exactly
+    c32 = p32.chi2(z.float(), grp)
+    c64 = p64.chi2(z.float().double(), grp)
+    assert c32.dtype == F64 and torch.equal(c32, c64)
+
+
+def test_batched_de_move_equals_torchemcee():
+    """E = 1, same global RNG stream: bitwise equal chains to panpe torchemcee DEMove."""
+    from panpe.likelihood_refinement.mcmc.torchemcee import DEMove, run_mcmc
+    import ensemble as EN
+    D, W, steps = 3, 16, 25
+    A = torch.tensor([[2.0, 0.3, 0.0], [0.3, 1.0, 0.2], [0.0, 0.2, 0.5]], dtype=F64)
+    prec = torch.linalg.inv(A)
+
+    def lp(x, group=None):
+        return -0.5 * ((x @ prec) * x).sum(-1)
+    x0 = torch.randn(W, D, generator=torch.Generator().manual_seed(3), dtype=F64)
+    torch.manual_seed(321)
+    np.random.seed(0)
+    backend, _ = run_mcmc(x0.clone(), lp, steps, moves=DEMove(), disable_tqdm=True)
+    ref_chain = backend.get_chain()
+    torch.manual_seed(321)
+    coords, logp = x0.clone()[None], lp(x0)[None]
+    mine = []
+    for _ in range(steps):
+        coords, logp, _, _ = EN.de_step(coords, logp, lp, EN.draw_de_like_torchemcee(W, "cpu", F64))
+        mine.append(coords[0].clone())
+    assert torch.equal(ref_chain, torch.stack(mine))
+
+
+def test_batched_de_move_targets_gaussian():
+    import ensemble as EN
+    E, W, D = 8, 32, 3
+    mus = torch.linspace(-2, 2, E, dtype=F64)[:, None].expand(E, D)
+    sds = torch.linspace(0.5, 2, E, dtype=F64)
+
+    def lp(x, group):
+        return -0.5 * (((x - mus[group]) / sds[group, None]) ** 2).sum(-1)
+    g = torch.Generator().manual_seed(0)
+    coords = torch.randn(E, W, D, generator=g, dtype=F64) * 3
+    group = torch.arange(E)
+    logp = lp(coords.reshape(-1, D), group.repeat_interleave(W)).view(E, W)
+    keep = []
+    for t in range(6000):
+        coords, logp, _, _ = EN.de_step(coords, logp, lp, EN.draw_de(E, W, g, "cpu", F64), group=group)
+        if t >= 1000 and t % 10 == 0:
+            keep.append(coords.clone())
+    x = torch.stack(keep)
+    assert (x.mean((0, 2)) - mus).abs().max() < 0.15 * sds.max()
+    assert ((x.var(dim=(0, 2)) / sds[:, None] ** 2) - 1).abs().max() < 0.15

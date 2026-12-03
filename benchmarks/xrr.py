@@ -12,7 +12,10 @@ otherwise), normalized by the acceptance probability c_K (log c_K is a constant
 and does not affect sampling). Exact draws by rejection on the SLD block, the
 same rule as layercount params.sample_unit.
 
-Precision: everything except the Abeles kernel runs in float64 (sigmoid, the
+Precision (default since 3 Dec 2026): the whole likelihood, including the reflectivity
+kernel, runs in float64 (kernel_dtype=torch.float64), whatever the sampler dtype. The
+float32-kernel option below is kept for comparison. History: everything except the kernel
+runs in float64 (sigmoid, the
 stick-breaking / roughness transform, contrast check, residuals): in float32,
 sigmoid saturates to exactly 1 for z >~ 17 and the fractional-power stick
 transform turns that into log-likelihood errors of ~100 (codex review, 3 Dec).
@@ -100,7 +103,8 @@ def model_curve(q: torch.Tensor, p: dict) -> torch.Tensor:
 class XRRProblem:
     """G curves sharing one grid q (N,), each with its own y (N,) and noise s."""
 
-    def __init__(self, K: int, q, y, s, device="cuda", dtype=torch.float32, kernel="parratt"):
+    def __init__(self, K: int, q, y, s, device="cuda", dtype=torch.float32, kernel="parratt",
+                 kernel_dtype=torch.float64, chunk=8192):
         if kernel not in ("parratt", "abeles"):
             raise ValueError("kernel must be 'parratt' or 'abeles' (panpe)")
         self.kernel = kernel
@@ -108,6 +112,11 @@ class XRRProblem:
         self.NS = n_struct(K)
         self.DIM = P.dim(K)
         self.device, self.dtype = torch.device(device), dtype
+        # the reflectivity kernel runs in float64 by default (decided 3 Dec 2026: float64 Parratt
+        # is 2-3x faster than panpe's float32 Abeles on the RTX 3060 and removes the float32
+        # critical-edge and far-tail errors); rows are evaluated in chunks to bound memory
+        self.kernel_dtype = kernel_dtype
+        self.chunk = chunk
         self.q = torch.as_tensor(np.asarray(q), dtype=dtype, device=device)
         self.y = torch.as_tensor(np.asarray(y), dtype=dtype, device=device)
         self.s = torch.as_tensor(np.asarray(s), dtype=dtype, device=device)
@@ -162,8 +171,10 @@ class XRRProblem:
     # ----------------------------------------------------------- likelihood
     def curves(self, z: torch.Tensor, kernel_dtype=None) -> torch.Tensor:
         """(N_rows, NS) -> model reflectivity (N_rows, N) on the shared grid.
-        Transform in float64; Abeles kernel in kernel_dtype (default: the problem dtype)."""
-        kd = kernel_dtype or self.dtype
+        Transform in float64; reflectivity kernel in kernel_dtype (default self.kernel_dtype)."""
+        kd = kernel_dtype or self.kernel_dtype
+        if z.shape[0] > self.chunk:
+            return torch.cat([self.curves(c, kd) for c in z.split(self.chunk)])
         u = torch.sigmoid(z.double())
         full = torch.cat([u, torch.full((u.shape[0], self.DIM - self.NS), 0.5,
                                         dtype=u.dtype, device=u.device)], 1)

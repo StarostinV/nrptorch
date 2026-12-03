@@ -196,6 +196,49 @@ def run_rwm(t, C, warmup, n, seed, device, dtype, cfg=AdaptationConfig(), init="
     return out, t1 - t0, t2 - t1, C, extra
 
 
+def run_ensemble_gmm(t, C, warmup, n, seed, device, dtype, move, W=128, init="reference", thin=1):
+    """C/W independent ensembles of W walkers (stretch move or DE-MC, panpe torchemcee
+    algorithms, batched); same evaluations per sweep as C RWM chains. No adaptation; the
+    warmup is burn-in. Walkers within an ensemble interact, so R-hat/ESS over walkers are
+    not comparable to independent chains (recorded with ensemble=True)."""
+    import ensemble as EN
+    if C % W:
+        raise ValueError("C must be a multiple of W")
+    E = C // W
+    step_fn, draw_fn = ((EN.stretch_step, EN.draw) if move == "stretch" else (EN.de_step, EN.draw_de))
+    gen = torch.Generator(device=device).manual_seed(seed)
+    ref_std = t.ref_scale.to(device=device, dtype=dtype)
+
+    def lp(x, g=None):
+        return t.log_prob(x)
+    x0 = (missed_mode_init(t, C, seed, device, dtype) if init == "missed"
+          else ref_std * torch.randn(C, t.D, generator=gen, device=device, dtype=dtype))
+    sync(device)
+    t0 = time.perf_counter()
+    with torch.no_grad():
+        coords = x0.view(E, W, t.D)
+        logp = lp(coords.reshape(-1, t.D)).view(E, W)
+        bad_w = torch.zeros((), device=device, dtype=torch.int64)
+        for _ in range(warmup):
+            coords, logp, _, b = step_fn(coords, logp, lp, draw_fn(E, W, gen, device, dtype))
+            bad_w += b
+        sync(device)
+        t1 = time.perf_counter()
+        out = torch.empty(n // thin, C, t.D, dtype=dtype, device=device)
+        nacc = torch.zeros((), device=device, dtype=torch.int64)
+        bad_s = torch.zeros((), device=device, dtype=torch.int64)
+        for i in range(n):
+            coords, logp, acc, b = step_fn(coords, logp, lp, draw_fn(E, W, gen, device, dtype))
+            nacc += acc.sum(); bad_s += b
+            if (i + 1) % thin == 0:
+                out[(i + 1) // thin - 1].copy_(coords.reshape(C, t.D))
+        sync(device)
+        t2 = time.perf_counter()
+    acc_rate = float(nacc) / (n * C)
+    return out, t1 - t0, t2 - t1, C, dict(local_acc_min=acc_rate, local_acc_max=acc_rate, ensemble=True,
+                                          nonfinite_warmup=int(bad_w), nonfinite_sample=int(bad_s))
+
+
 # ------------------------------------------------------------------ metrics
 def metrics(samples: torch.Tensor, t: T.Target) -> dict:
     x = samples.detach().double().cpu()
@@ -280,6 +323,10 @@ def run_one(cfg: dict, device, dtype) -> dict:
         samples, tw, ts, eps, extra = run_pt(
             t, cfg["K"], cfg["B"], "deo" if cfg["method"] == "nrpt" else "reversible",
             cfg["warmup"], cfg["n"], cfg["seed"], device, dtype, init=init, thin=cfg.get("thin", 1))
+    elif cfg["method"] in ("ens", "de"):
+        samples, tw, ts, eps, extra = run_ensemble_gmm(
+            t, cfg["K"] * cfg["B"], cfg["warmup"], cfg["n"], cfg["seed"], device, dtype,
+            move="stretch" if cfg["method"] == "ens" else "de", init=init, thin=cfg.get("thin", 1))
     else:
         samples, tw, ts, eps, extra = run_rwm(t, cfg["K"] * cfg["B"], cfg["warmup"], cfg["n"],
                                               cfg["seed"], device, dtype, init=init,
@@ -337,7 +384,19 @@ def gmm_suite(seeds=(0, 1, 2), K=128, B=16, warmup=4096, n=8192):
                                warmup=warmup, n=n, seed=seed, init=init, thin=4)
 
 
-SUITES = {"main": main_suite, "allocation": allocation_suite, "gmm": gmm_suite}
+def gmm_ensemble_suite(seeds=(0, 1, 2), K=128, B=16, warmup=4096, n=8192):
+    """Population baselines on the GMM targets (added 3 Dec 2026): stretch-move ensemble and
+    DE-MC, 16 ensembles x 128 walkers = 2048 evaluations per sweep (as RWM / NRPT K x B)."""
+    for target in T.GMM_SUITE:
+        for init in ("reference", "missed"):
+            for seed in seeds:
+                for method in ("ens", "de"):
+                    yield dict(suite="gmm", target=target, method=method, K=K, B=B,
+                               warmup=warmup, n=n, seed=seed, init=init, thin=4)
+
+
+SUITES = {"main": main_suite, "allocation": allocation_suite, "gmm": gmm_suite,
+          "gmm_ensemble": gmm_ensemble_suite}
 
 
 def key(c, device, dtype, commit, hardware):
