@@ -60,11 +60,20 @@ def parratt_t(q: torch.Tensor, d: torch.Tensor, sigma: torch.Tensor, rho: torch.
     excluded); sigma (B,L+1) interface roughnesses; rho (B,L+1) SLDs (1e-6 A^-2) of the
     layers and the substrate; ambient SLD 0. Elementwise complex arithmetic only, no
     2x2 matrix products. Returns |r|^2 clamped to 1, (B,N), in q's real dtype.
+
+    Critical edge: a layer with kz^2 = 0 exactly (q at its critical edge; reachable in
+    float32 for valid priors, codex review) makes the recursion 0/0 (r = +1 then -1 with unit
+    phase). Exactly-zero kz^2 (and only those) gets kz^2 = i * 1e-12 (q/2)^2, i.e. |kz| ~
+    1e-6 q/2 and |r| ~ 1 - 2e-6, which float32 resolves; R is continuous there, so this is
+    the limit to ~1e-6. Nonzero kz^2 are untouched (equality with panpe abeles: 1e-9, float64).
     """
     cdt = torch.complex128 if q.dtype == torch.float64 else torch.complex64
     B, L = d.shape
     rho_all = torch.cat([torch.zeros(B, 1, dtype=rho.dtype, device=rho.device), rho], 1) * 1e-6
-    kz = torch.sqrt(((q / 2) ** 2)[:, :, None].to(cdt) - (4 * math.pi * rho_all)[:, None, :].to(cdt))
+    k0sq = ((q / 2) ** 2)[:, :, None]
+    kz2 = k0sq.to(cdt) - (4 * math.pi * rho_all)[:, None, :].to(cdt)
+    kz2 = torch.where(kz2 == 0, (1j * 1e-12 * k0sq).to(cdt), kz2)
+    kz = torch.sqrt(kz2)
     k1, k2 = kz[..., :-1], kz[..., 1:]  # (B,N,L+1)
     r = (k1 - k2) / (k1 + k2) * torch.exp(-2 * k1 * k2 * (sigma ** 2)[:, None, :].to(cdt))
     ph = torch.exp(2j * kz[..., 1:-1] * d[:, None, :].to(cdt))  # (B,N,L)

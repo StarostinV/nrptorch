@@ -245,3 +245,24 @@ def test_parratt_kernel_matches_panpe_abeles(K):
         z = par.sample_reference(500, generator=g, device="cpu", dtype=F64)
         Rp, Ra = par.curves(z).double(), abl.curves(z).double()
         torch.testing.assert_close(Rp, Ra, rtol=rtol, atol=1e-12)
+
+
+@pytest.mark.parametrize("dt", [torch.float32, F64])
+def test_parratt_is_finite_at_the_critical_edge(dt):
+    """codex's case (K = 1, standard grid, float32: the slab's kz = 0 at q = 0.02) and an
+    exact-critical float64 point: finite, and equal to the limit from either side."""
+    q = np.linspace(0.01, 0.30, 117)
+    pr = X.XRRProblem(1, q, np.ones((1, 117)), np.ones(1) * 0.1, device="cpu", dtype=dt)
+    z = torch.tensor([[0, -1.4129152297973633, 0, 0]], dtype=dt)
+    R = pr.curves(z)
+    assert torch.isfinite(R).all()
+    # exact critical point in float64: rho chosen so that (q/2)^2 = 4 pi rho 1e-6 at q = 0.02
+    qc = torch.tensor([[0.02]], dtype=F64)
+    rho_c = (0.01 ** 2) / (4 * math.pi) * 1e6
+    for drho in (0.0, 1e-9, -1e-9):
+        r = X.parratt_t(qc, torch.tensor([[300.0, 12.0]], dtype=F64), torch.tensor([[10.0, 1.8, 2.0]], dtype=F64),
+                        torch.tensor([[rho_c + drho, 18.8, 20.1]], dtype=F64))
+        assert torch.isfinite(r).all()
+        if drho == 0.0:
+            r0 = r
+    assert abs(float(r - r0)) < 1e-6
