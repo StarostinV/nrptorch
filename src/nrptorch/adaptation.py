@@ -12,7 +12,8 @@ At the end of every round except the last:
   new betas invert it at equally spaced quantiles (small-gap approximation
   r_i ~ lambda(beta_i) * dbeta_i);
 * preconditioner: per-slot coordinate variances of the round's draws,
-  shrunk toward ``precond_floor``; step sizes reset to 2.38 / sqrt(D).
+  shrunk toward ``precond_floor``; step sizes reset to the explorer's default_step(D)
+  (RWM 2.38 / sqrt(D), MALA 1.65 / D^(1/6), HMC 1 / (L D^(1/4))).
 The last round never changes the schedule or preconditioner, so step sizes
 are tuned on the frozen production ladder.
 
@@ -46,7 +47,7 @@ class AdaptationConfig:
     adapt_precond: bool = True
     first_round: int = 128
     discard_frac: float = 0.25
-    target_accept: float = 0.234
+    target_accept: float | None = None  # None: the explorer's own (RWM 0.234, MALA 0.574, HMC 0.8)
     rm_scale: float = 1.0
     rm_kappa: float = 0.6
     min_step: float = 1e-6
@@ -61,7 +62,7 @@ class AdaptationConfig:
         checks = [
             (self.first_round >= 1, "first_round >= 1"),
             (0 <= self.discard_frac < 1, "0 <= discard_frac < 1"),
-            (0 < self.target_accept < 1, "0 < target_accept < 1"),
+            (self.target_accept is None or 0 < self.target_accept < 1, "0 < target_accept < 1"),
             (self.rm_scale > 0 and 0.5 < self.rm_kappa <= 1, "rm_scale > 0, 0.5 < rm_kappa <= 1"),
             (0 < self.min_step < self.max_step, "0 < min_step < max_step"),
             (self.barrier_floor >= 0 and self.min_spacing > 0, "barrier_floor >= 0, min_spacing > 0"),
@@ -154,6 +155,10 @@ def adaptive_warmup(sampler, state: NRPTState, n_sweeps: int, cfg: AdaptationCon
     def from_g(t):
         return t if grouped else t[0]
 
+    target = cfg.target_accept if cfg.target_accept is not None else getattr(
+        sampler.explorer, "target_accept", 0.234)
+    reset_step = (sampler.explorer.default_step(D) if hasattr(sampler.explorer, "default_step")
+                  else 2.38 / math.sqrt(D))
     history = []
     lens = cfg.round_lengths(n_sweeps)
     for r, n_round in enumerate(lens):
@@ -173,7 +178,7 @@ def adaptive_warmup(sampler, state: NRPTState, n_sweeps: int, cfg: AdaptationCon
                 acc = ((after.group_local_accepts - before.group_local_accepts)[:, 1:].to(state.x.dtype)
                        / (Bg * sampler.L))  # (G,K-1)
                 gamma = cfg.rm_scale / (t + 1) ** cfg.rm_kappa
-                log_step = torch.cat([log_step[:, :1], log_step[:, 1:] + gamma * (acc - cfg.target_accept)], 1)
+                log_step = torch.cat([log_step[:, :1], log_step[:, 1:] + gamma * (acc - target)], 1)
                 log_step = log_step.clamp(math.log(cfg.min_step), math.log(cfg.max_step))
                 state = replace(state, step_size=from_g(log_step.exp()))
             if t >= n_discard:
@@ -213,7 +218,7 @@ def adaptive_warmup(sampler, state: NRPTState, n_sweeps: int, cfg: AdaptationCon
                 w = st.n / (st.n + cfg.precond_prior_n)
                 pre = (w * var + (1 - w) * cfg.precond_floor).clamp(min=cfg.precond_floor)  # (G,K,D)
                 pre = torch.cat([to_g(state.precond_diag)[:, :1], pre[:, 1:].to(state.x.dtype)], 1)
-                step = torch.full_like(state.step_size, 2.38 / math.sqrt(D))
+                step = torch.full_like(state.step_size, reset_step)
                 state = replace(state, precond_diag=from_g(pre), step_size=step)
         rec["new_betas"] = state.betas.double().cpu().clone()
         history.append(rec)
