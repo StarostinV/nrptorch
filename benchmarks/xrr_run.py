@@ -214,7 +214,15 @@ def run_rwm(pr, warmup, n, thin, seed, cfg=AdaptationConfig(), explorer="rwm", n
 def run_ensemble(pr, warmup, n, thin, seed, move="stretch"):
     """Batched affine-invariant ensemble (move='stretch', emcee/torchemcee StretchMove) or
     differential-evolution MCMC (move='de', torchemcee DEMove), WALKERS walkers per curve."""
-    step_fn, draw_fn = ((EN.stretch_step, EN.draw) if move == "stretch" else (EN.de_step, EN.draw_de))
+    if move == "stretch":
+        step_fn, draw_fn = EN.stretch_step, EN.draw
+    elif move == "de":
+        step_fn, draw_fn = EN.de_step, EN.draw_de
+    elif move == "de_mix":  # ter Braak mixture: base step 1 with probability 0.1 (user, 3 Dec 2026)
+        step_fn = EN.de_step
+        draw_fn = lambda E, W, g, dev, dt: EN.draw_de(E, W, g, dev, dt, p_jump=0.1)
+    else:
+        raise ValueError(move)
     G, NS, W = pr.G, pr.NS, WALKERS
     dev, dt = DEV, torch.float32
     gen = torch.Generator(device=dev).manual_seed(seed)
@@ -352,8 +360,8 @@ def run(a):
                                                   explorer=a.explorer, n_leapfrog=a.n_leapfrog)
     elif a.method == "ensemble":
         x, tw, ts, extra, b_cold, b_any = run_ensemble(pr, a.warmup, a.n, a.thin, a.seed, move="stretch")
-    elif a.method == "de":
-        x, tw, ts, extra, b_cold, b_any = run_ensemble(pr, a.warmup, a.n, a.thin, a.seed, move="de")
+    elif a.method in ("de", "de_mix"):
+        x, tw, ts, extra, b_cold, b_any = run_ensemble(pr, a.warmup, a.n, a.thin, a.seed, move=a.method)
     elif a.method == "npe":
         x, tw, ts, extra, b_cold, b_any = run_npe(pr, data, a.seed)
     else:
@@ -393,7 +401,7 @@ if __name__ == "__main__":
     ap.add_argument("cmd", choices=["run"])
     ap.add_argument("--K", type=int, required=True)
     ap.add_argument("--set", default="cal", choices=["cal", "sel"])
-    ap.add_argument("--method", required=True, choices=["nrpt", "rpt", "rwm", "ensemble", "de", "npe"])
+    ap.add_argument("--method", required=True, choices=["nrpt", "rpt", "rwm", "ensemble", "de", "de_mix", "npe"])
     ap.add_argument("--n-curves", type=int, default=300)
     ap.add_argument("--warmup", type=int, default=4096)
     ap.add_argument("--n", type=int, default=8192)

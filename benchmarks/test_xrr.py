@@ -450,3 +450,35 @@ def test_gap_saturated_coordinates_stay_in_support(dt):
     zz = (torch.rand(5000, pr.NS, generator=g, dtype=F64) * 2 - 1).to(dt) * 60
     rr = 6 + 10 * pr.z_to_u(zz)[:, 2:4]
     assert ((rr >= 6) & (rr <= 16)).all() and ((rr[:, 1] - rr[:, 0]).abs() >= X.P.D_RHO_MIN - 1e-9).all()
+
+
+def test_de_mixture_equals_torchemcee_move_mixture():
+    """E = 1: DE mixture (gamma0 = 1 with probability 0.1, else 2.38/sqrt(2D)) is bitwise equal
+    to torchemcee run_mcmc with moves ((DEMove(), 0.9), (DEMove(g0=1.0), 0.1)); the move choice
+    is drawn with numpy exactly as run_mcmc does."""
+    from panpe.likelihood_refinement.mcmc.torchemcee import DEMove, run_mcmc
+    import ensemble as EN
+    D, W, steps = 3, 16, 40
+    A = torch.tensor([[2.0, 0.3, 0.0], [0.3, 1.0, 0.2], [0.0, 0.2, 0.5]], dtype=F64)
+    prec = torch.linalg.inv(A)
+
+    def lp(x, group=None):
+        return -0.5 * ((x @ prec) * x).sum(-1)
+    x0 = torch.randn(W, D, generator=torch.Generator().manual_seed(3), dtype=F64)
+    moves = (DEMove(), DEMove(g0=1.0))
+    torch.manual_seed(77)
+    np.random.seed(5)
+    backend, _ = run_mcmc(x0.clone(), lp, steps, moves=((moves[0], 0.9), (moves[1], 0.1)), disable_tqdm=True)
+    ref_chain = backend.get_chain()
+    torch.manual_seed(77)
+    np.random.seed(5)
+    coords, logp = x0.clone()[None], lp(x0)[None]
+    mine, jumps = [], 0
+    for _ in range(steps):
+        mv = np.random.choice(moves, p=np.array([0.9, 0.1]))
+        jump = mv is moves[1]
+        jumps += jump
+        coords, logp, _, _ = EN.de_step(coords, logp, lp, EN.draw_de_like_torchemcee(W, "cpu", F64, jump=jump))
+        mine.append(coords[0].clone())
+    assert jumps > 0
+    assert torch.equal(ref_chain, torch.stack(mine))

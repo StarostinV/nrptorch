@@ -238,7 +238,15 @@ def run_ensemble_gmm(t, C, warmup, n, seed, device, dtype, move, W=128, init="re
     if C % W:
         raise ValueError("C must be a multiple of W")
     E = C // W
-    step_fn, draw_fn = ((EN.stretch_step, EN.draw) if move == "stretch" else (EN.de_step, EN.draw_de))
+    if move == "stretch":
+        step_fn, draw_fn = EN.stretch_step, EN.draw
+    elif move == "de":
+        step_fn, draw_fn = EN.de_step, EN.draw_de
+    elif move == "de_mix":  # ter Braak mixture: base step 1 with probability 0.1
+        step_fn = EN.de_step
+        draw_fn = lambda E_, W_, g, dev, dt: EN.draw_de(E_, W_, g, dev, dt, p_jump=0.1)
+    else:
+        raise ValueError(move)
     gen = torch.Generator(device=device).manual_seed(seed)
     ref_std = t.ref_scale.to(device=device, dtype=dtype)
 
@@ -358,10 +366,10 @@ def run_one(cfg: dict, device, dtype) -> dict:
             t, cfg["K"], cfg["B"], "deo" if cfg["method"] == "nrpt" else "reversible",
             cfg["warmup"], cfg["n"], cfg["seed"], device, dtype, init=init, thin=cfg.get("thin", 1),
             explorer=explorer)
-    elif cfg["method"] in ("ens", "de"):
+    elif cfg["method"] in ("ens", "de", "de_mix"):
         samples, tw, ts, eps, extra = run_ensemble_gmm(
             t, cfg["K"] * cfg["B"], cfg["warmup"], cfg["n"], cfg["seed"], device, dtype,
-            move="stretch" if cfg["method"] == "ens" else "de", init=init, thin=cfg.get("thin", 1))
+            move="stretch" if cfg["method"] == "ens" else cfg["method"], init=init, thin=cfg.get("thin", 1))
     else:
         samples, tw, ts, eps, extra = run_rwm(t, cfg["K"] * cfg["B"], cfg["warmup"], cfg["n"],
                                               cfg["seed"], device, dtype, init=init,
@@ -436,8 +444,18 @@ def gmm_ensemble_suite(seeds=(0, 1, 2), K=128, B=16, warmup=4096, n=8192):
                                warmup=warmup, n=n, seed=seed, init=init, thin=4)
 
 
+def gmm_de_mix_suite(seeds=(0, 1, 2), K=128, B=16, warmup=4096, n=8192):
+    """DE mixture (base step 1 with probability 0.1, else 2.38/sqrt(2D)), same layout as
+    gmm_ensemble (16 ensembles x 128 walkers)."""
+    for target in T.GMM_SUITE:
+        for init in ("reference", "missed"):
+            for seed in seeds:
+                yield dict(suite="gmm", target=target, method="de_mix", K=K, B=B,
+                           warmup=warmup, n=n, seed=seed, init=init, thin=4)
+
+
 SUITES = {"main": main_suite, "allocation": allocation_suite, "gmm": gmm_suite,
-          "gmm_ensemble": gmm_ensemble_suite}
+          "gmm_ensemble": gmm_ensemble_suite, "gmm_de_mix": gmm_de_mix_suite}
 
 
 def key(c, device, dtype, commit, hardware):

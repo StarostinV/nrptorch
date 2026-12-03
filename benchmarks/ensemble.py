@@ -109,7 +109,11 @@ def de_step(coords: Tensor, logp: Tensor, log_prob_fn, rand: dict, g0: float | N
         y = x + gamma * (c_b - c_a),  gamma = g0 * (1 + sigma * n),  n ~ N(0, 1),
     with (a, b) a uniformly chosen ordered pair of distinct walkers of the other half;
     symmetric proposal, accept iff log p(y) - log p(x) > log V.
-    rand: labels (E,W); pair_idx (2,E,W/2) in [0, h(h-1)); gamma_n (2,E,W/2); log_u (2,E,W/2).
+    rand: labels (E,W); pair_idx (2,E,W/2) in [0, h(h-1)); gamma_n (2,E,W/2); log_u (2,E,W/2);
+    optional jump (E,) bool: for that ensemble and step the base step size is 1 instead of g0
+    (ter Braak 2006 mode-jumping move: y = x + (c_b - c_a) can land a walker in the mode another
+    walker occupies). The jump flag is drawn independently of the state, so the step is a
+    state-independent mixture of two valid DE kernels.
     Returns coords, logp, accepted (E,W), n_nonfinite.
     """
     E, W, D = coords.shape
@@ -129,7 +133,10 @@ def de_step(coords: Tensor, logp: Tensor, log_prob_fn, rand: dict, g0: float | N
         pr = pairs[rand["pair_idx"][k]]  # (E,h,2)
         ca = torch.gather(c, 1, pr[..., 0:1].expand(E, h, D))
         cb = torch.gather(c, 1, pr[..., 1:2].expand(E, h, D))
-        gamma = g0 * (1 + sigma * rand["gamma_n"][k])  # (E,h)
+        base = torch.full((E, 1), float(g0), dtype=coords.dtype, device=coords.device)
+        if "jump" in rand:
+            base = torch.where(rand["jump"][:, None], torch.ones_like(base), base)
+        gamma = base * (1 + sigma * rand["gamma_n"][k])  # (E,h)
         y = s + gamma[..., None] * (cb - ca)
         g_rows = group.repeat_interleave(h) if group is not None else None
         lp_y = log_prob_fn(y.reshape(E * h, D), g_rows).view(E, h)
@@ -144,19 +151,24 @@ def de_step(coords: Tensor, logp: Tensor, log_prob_fn, rand: dict, g0: float | N
     return coords, logp, accepted, n_bad
 
 
-def draw_de(E: int, W: int, generator, device, dtype) -> dict:
+def draw_de(E: int, W: int, generator, device, dtype, p_jump: float = 0.0) -> dict:
+    """p_jump > 0: per ensemble and step, use the base step size 1 with probability p_jump
+    (DE mixture move; ter Braak 2006 uses 0.1)."""
     if W % 2:
         raise ValueError("W must be even")
     h = W // 2
     perm = torch.argsort(torch.rand(E, W, generator=generator, device=device), dim=1)
     labels = (torch.arange(W, device=device) % 2)[perm]
-    return dict(labels=labels,
+    extra = {}
+    if p_jump > 0:
+        extra["jump"] = torch.rand(E, generator=generator, device=device) < p_jump
+    return dict(labels=labels, **extra,
                 pair_idx=torch.randint(h * (h - 1), (2, E, h), generator=generator, device=device),
                 gamma_n=torch.randn(2, E, h, generator=generator, device=device, dtype=dtype),
                 log_u=torch.log(torch.rand(2, E, h, generator=generator, device=device, dtype=dtype)))
 
 
-def draw_de_like_torchemcee(W: int, device, dtype) -> dict:
+def draw_de_like_torchemcee(W: int, device, dtype, jump: bool | None = None) -> dict:
     """E = 1, global RNG in torchemcee's DEMove order: randperm(W) for the split; per half
     randint(0, h(h-1), (h,)) and randn(h, 1) on the CPU (float32, then cast), then
     rand(h) on the device for the acceptance."""
@@ -167,5 +179,8 @@ def draw_de_like_torchemcee(W: int, device, dtype) -> dict:
         pi.append(torch.randint(0, h * (h - 1), (h,)).to(device))
         gn.append(torch.randn(h, 1).to(device=device, dtype=dtype)[:, 0])
         lu.append(torch.log(torch.rand(h, device=device, dtype=dtype)))
-    return dict(labels=labels[None], pair_idx=torch.stack(pi)[:, None], gamma_n=torch.stack(gn)[:, None],
-                log_u=torch.stack(lu)[:, None])
+    out = dict(labels=labels[None], pair_idx=torch.stack(pi)[:, None], gamma_n=torch.stack(gn)[:, None],
+               log_u=torch.stack(lu)[:, None])
+    if jump is not None:
+        out["jump"] = torch.tensor([jump], device=device)
+    return out
