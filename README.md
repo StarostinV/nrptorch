@@ -51,7 +51,11 @@ res.log_evidence        # log marginal likelihood (stepping-stone estimate)
 
 `sample` adapts the temperature ladder, step sizes and a diagonal preconditioner
 during warmup, then freezes them, and flags runs that should not be trusted (for
-example disagreeing ladders, no round trips, or a ladder that is too coarse). The
+example disagreeing ladders, no round trips, or a ladder that is too coarse). The same
+run estimates the log-evidence at no extra cost: stepping stone (the default),
+reverse stepping stone, and plain and variance-corrected thermodynamic integration,
+each with a Monte Carlo standard error, compared against analytic answers in the
+[log-evidence guide](https://starostinv.github.io/nrptorch/guide/evidence/). The
 explorer can be random-walk Metropolis (default), MALA, HMC, or an ensemble move
 (stretch, differential evolution). The [documentation](https://starostinv.github.io/nrptorch/)
 covers the underlying classes (`NRPT`, `GeometricPath`, the explorers) for full
