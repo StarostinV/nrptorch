@@ -1,6 +1,6 @@
 # What's new
 
-## 0.2.0 (in development)
+## 0.2.0
 
 * **One-call interface.** `nrptorch.sample(log_likelihood, prior)` runs the
   whole pipeline and returns draws, a summary table, warnings for runs that

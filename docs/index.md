@@ -36,7 +36,7 @@ PT.*
 
 ## Where to start
 
-* [What's new](changelog.md) in 0.2.0 (in development): `nrptorch.sample`,
+* [What's new](changelog.md) in 0.2.0: `nrptorch.sample`,
   log-evidence, ensemble explorers, Pyro and Stan models.
 
 * [Installation](installation.md) and the [quickstart](quickstart.md).
