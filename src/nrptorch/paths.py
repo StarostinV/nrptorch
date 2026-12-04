@@ -157,3 +157,53 @@ class DiagNormalReference:
         loc, scale, _ = self._params(device, dtype)
         z = torch.randn(n, self.dim, generator=generator, device=device, dtype=dtype)
         return loc + scale * z
+
+
+class MultivariateNormalReference:
+    """Normal reference N(loc, cov) with a full covariance, generator-aware sampling.
+
+    Typical use: a Gaussian fitted to a pilot run or a Laplace approximation, optionally
+    widened (``cov * inflation**2``) so every mode of the target has reference mass."""
+
+    def __init__(self, loc, cov):
+        loc = torch.as_tensor(loc).detach().clone()
+        cov = torch.as_tensor(cov).detach().clone()
+        if loc.dim() != 1 or cov.shape != (loc.shape[0], loc.shape[0]):
+            raise ShapeError("loc must have shape (D,) and cov shape (D, D)")
+        if not (torch.isfinite(loc).all() and torch.isfinite(cov).all()):
+            raise ValueError("loc and cov must be finite")
+        cov64 = cov.double()
+        scale = float(cov64.abs().max())
+        if float((cov64 - cov64.T).abs().max()) > 1e-10 * scale:  # relative to the covariance's size
+            raise ValueError("cov must be symmetric")
+        # exactly symmetric without arithmetic (no overflow, no underflow of subnormal entries)
+        self.chol = torch.linalg.cholesky(torch.tril(cov64) + torch.tril(cov64, -1).T)  # raises if not PD
+        self.loc, self.cov, self.dim = loc, cov, loc.shape[0]
+        self._const = float(-(self.chol.diagonal().log().sum() + 0.5 * self.dim * math.log(2 * math.pi)))
+        self._cache: dict = {}
+
+    def _params(self, device, dtype):
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        key = (device, dtype)
+        if key not in self._cache:
+            chol = self.chol.to(dtype=dtype)
+            d = chol.diagonal()
+            if not (torch.isfinite(chol).all() and (d > 0).all()):
+                raise ValueError(f"the covariance's Cholesky factor is not representable in {dtype}")
+            loc = self.loc.to(dtype=dtype)
+            if not torch.isfinite(loc).all():
+                raise ValueError(f"the reference mean is not representable in {dtype}")
+            self._cache[key] = (loc.to(device), chol.to(device))
+        return self._cache[key]
+
+    def log_prob(self, x: Tensor) -> Tensor:
+        loc, chol = self._params(x.device, x.dtype)
+        z = torch.linalg.solve_triangular(chol, (x - loc).T, upper=False).T
+        return -0.5 * z.pow(2).sum(-1) + self._const
+
+    def sample(self, n: int, *, generator, device, dtype) -> Tensor:
+        loc, chol = self._params(device, dtype)
+        z = torch.randn(n, self.dim, generator=generator, device=device, dtype=dtype)
+        return loc + z @ chol.T
