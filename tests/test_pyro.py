@@ -449,3 +449,16 @@ def test_ensemble_explorer_and_evidence():
     cov = 0.25 * torch.eye(n, dtype=F64) + 4.0 * torch.ones(n, n, dtype=F64)
     truth = float(torch.distributions.MultivariateNormal(torch.zeros(n, dtype=F64), cov).log_prob(Y))
     assert abs(r.log_evidence - truth) < 5 * r.evidence.mcse + 0.05
+
+
+def test_distribution_mask_inside_independent():
+    """Review r9: a masked element of an Independent (to_event) likelihood outside its support must
+    not invalidate the event (exact: likelihood (1/a) 1{a > 0.2} for the unmasked y = 0.2)."""
+    def model():
+        a = pyro.sample("a", dist.LogNormal(torch.tensor(0.0, dtype=F64), 1.0))
+        lik = dist.Uniform(torch.zeros(2, dtype=F64), a[..., None]).mask(torch.tensor([True, False])).to_event(1)
+        pyro.sample("y", lik, obs=torch.tensor([0.2, 1.0], dtype=F64))
+    for vec in (True, False):
+        ll = PyroModelPath(model, vectorize=vec).log_likelihood(torch.tensor([[-1.0], [1.0], [-2.0]], dtype=F64))
+        assert torch.allclose(ll[:2], torch.tensor([1.0, -1.0], dtype=F64)), ll  # a = e^-1 > 0.2, a = e
+        assert ll[2] == float("-inf")  # a = e^-2 < 0.2: the unmasked observation is outside

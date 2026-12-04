@@ -142,32 +142,54 @@ def _is_validation_error(e: BaseException) -> bool:
     return False
 
 
+def _elementwise_valid(d, value):
+    """Validity of ``value`` under distribution ``d`` per batch element of ``d`` (bool tensor or
+    Python bool), applying every mask at its own dimensions before any event reduction:
+    Independent reduces its reinterpreted dims only after its base's masks are applied;
+    MaskedDistribution exempts masked entries; ExpandedDistribution broadcasts its base; any
+    other distribution checks its support (which reduces its own event dims)."""
+    name = type(d).__name__
+    base = d.__dict__.get("base_dist")
+    if name == "Independent" and base is not None:
+        inner = _elementwise_valid(base, value)
+        n = d.reinterpreted_batch_ndims
+        if isinstance(inner, bool) or n == 0:
+            return inner
+        inner = torch.as_tensor(inner)
+        shape = tuple(base.batch_shape)
+        inner = inner.expand(torch.broadcast_shapes(inner.shape, shape)) if inner.dim() else inner
+        return inner.flatten(-n).all(-1) if inner.dim() >= n else bool(inner.all())
+    if name == "MaskedDistribution" and base is not None:
+        m = d.__dict__.get("_mask")
+        if m is False:
+            return True
+        inner = _elementwise_valid(base, value)
+        if m is True or m is None:
+            return inner
+        return torch.as_tensor(inner) | ~m
+    if name == "ExpandedDistribution" and base is not None:
+        return _elementwise_valid(base, value)
+    return d.support.check(value)
+
+
 def _observed_site_valid(site) -> bool:
     """One state, one observed site: parameters valid and every unmasked observation inside the
-    support. Site masks (poutine.mask) and distribution masks (MaskedDistribution) exempt entries;
-    a mask that cannot be aligned with the support check makes the check conservative."""
+    support. Site masks (poutine.mask) and distribution masks (MaskedDistribution, at their own
+    dimensions, before Independent event reductions) exempt entries."""
     m = site["mask"]
     if m is False:
         return True
-    eff = m if isinstance(m, Tensor) else True
-    d = site["fn"]
-    while d is not None:
-        if type(d).__name__ == "MaskedDistribution":
-            dm = d.__dict__.get("_mask")
-            if dm is False:
-                return True
-            if isinstance(dm, Tensor):
-                eff = dm if eff is True else eff & dm
-        d = d.__dict__.get("base_dist")
     if not _all_params_valid(site["fn"]):
         return False
-    inside = site["fn"].support.check(site["value"])
-    if eff is True:
-        return bool(inside.all())
-    try:
-        return not bool(((~inside) & eff).any())
-    except RuntimeError:  # shapes do not align: require the whole value inside the support
-        return bool(inside.all())
+    ok = _elementwise_valid(site["fn"], site["value"])
+    if isinstance(ok, bool):
+        return ok
+    if isinstance(m, Tensor):
+        try:
+            ok = ok | ~m
+        except RuntimeError:  # shapes do not align: the site mask cannot exempt anything
+            pass
+    return bool(torch.as_tensor(ok).all())
 
 
 def _all_params_valid(fn) -> bool:
