@@ -113,6 +113,21 @@ at 100% on 3 Dec), so timings are informational.
 - Report: one table of TV per target, start and arm, then at most one figure, after the results
   are curated.
 
+## 8a. Differences from the earlier records (codex pre-launch review, 3 Dec)
+
+- Same targets, truth, missed-start draws (seed 10000 + seed) and point-estimate metrics. The NRPT
+  layout change assigns the same pool of missed-start draws to different slots.
+- Random streams differ: the library derives separate initialization / local / exchange
+  generators from the seed, and the untempered reference starts are library draws. Runs are not
+  seed-paired with the old ones: compare against their 3-seed ranges, not run by run.
+- Untempered kernels evaluate the target through the path (log q + score); same target, not
+  bitwise the old trajectories.
+- Ensemble arms: R-hat, bulk/tail/mean ESS, their validity count and the TV standard error are
+  computed over ensembles (ensemble-mean traces, bootstrap over ensembles); walker-level values
+  are kept only under *_walkers keys. Not comparable to the walker-level ESS/R-hat of old records.
+- `evals_total` includes initialization, as in run.py. Records carry the full per-pair swap
+  rejection, the canonical run configuration, and the imported nrptorch path.
+
 ## 9. Out of scope (later, separately approved)
 
 XRR with the new arms; three-seed replication of whatever E2/E3 show; reversible-PT arms with DE;
