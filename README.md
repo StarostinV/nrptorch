@@ -59,7 +59,9 @@ each with a Monte Carlo standard error, compared against analytic answers in the
 explorer can be random-walk Metropolis (default), MALA, HMC, or an ensemble move
 (stretch, differential evolution). The [documentation](https://starostinv.github.io/nrptorch/)
 covers the underlying classes (`NRPT`, `GeometricPath`, the explorers) for full
-control: many posteriors in one run, checkpoints, and custom adaptation.
+control: many posteriors in one run, checkpoints, and custom adaptation. Models written in Stan
+(including posteriordb posteriors) run through BridgeStan with `pip install "nrptorch[stan]"`;
+see [what's new](https://starostinv.github.io/nrptorch/changelog/).
 
 ## How it works
 

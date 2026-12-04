@@ -4,4 +4,6 @@
 
 ::: nrptorch.DiagNormalReference
 
+::: nrptorch.MultivariateNormalReference
+
 ::: nrptorch.ShapeError

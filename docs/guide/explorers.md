@@ -78,6 +78,53 @@ in `nonfinite_local`.
 `n_leapfrog` and `jitter` change the transition, so checkpoints record them
 and `restore` refuses a mismatch.
 
+## Ensemble explorers: StretchMove and DEMove
+
+Ensemble moves propose new states from the positions of other walkers at the
+same temperature, so they adapt to the target's scale and correlations without
+a preconditioner:
+
+* `StretchMove(a=2.0)` is the affine-invariant stretch move of emcee (Goodman
+  and Weare, 2010).
+* `DEMove(gamma0=None, sigma=1e-5, adapt=True)` is the differential-evolution
+  move (ter Braak, 2006). Its step is `step * gamma0 * (c_b - c_a)`, with
+  `gamma0` defaulting to 2.38/sqrt(2D) and `step` tuned in warmup.
+
+With an ensemble explorer, `NRPT(..., ensemble_size=W)` groups every W
+consecutive ladders into an ensemble: at each temperature, the W replicas of the
+block are the walkers. W must be even, at least 2D (each half must span the
+space), and divide the ladders per group. Ladders of one ensemble are dependent,
+so R-hat, ESS and the evidence MCSE use whole ensembles as independent units
+(`SampleResult.independent_units()`). `nrptorch.sample(..., explorer="stretch")`
+or `"de"` sets W = max(2D, 4) and 4 ensembles by default.
+
+## Combining moves: Mixture and Cycle
+
+* `Mixture([(move_1, w_1), (move_2, w_2), ...])` applies one randomly chosen
+  move per unit and call, with probabilities proportional to the weights.
+* `Cycle([move_1, move_2, ...])` applies every move in order.
+
+Each component keeps its own step size, target acceptance and `adapt` flag; the
+diagonal preconditioner is shared. A combination containing an ensemble move is
+itself an ensemble explorer. Example: DE with a fixed scale of 1 on 10% of the
+calls, which proposes jumps between modes (ter Braak, 2006), and tuned DE
+otherwise.
+
+## The untempered baseline
+
+`Untempered(path, explorer, n_chains)` runs the same explorers, with the same
+adaptation, at β = 1 only. It is the baseline for "NRPT(X) against X" at equal
+cost (B·K chains for B ladders × K temperatures).
+
+```python
+--8<-- "docs/examples/ensembles.py"
+```
+
+The ensemble explorers are new in 0.2.0. A first one-seed screen on Gaussian
+mixtures is in `docs/results/ensemble_gmm.jsonl`
+([benchmark design](https://github.com/StarostinV/nrptorch/blob/main/docs/design/ENSEMBLE_BENCHMARK_DESIGN.md)).
+Recommendations on when to prefer them will follow its replication.
+
 ## Writing your own
 
 An explorer is an object with attributes `name` and `target_accept` and methods

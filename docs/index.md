@@ -12,7 +12,10 @@ What the library provides:
   (beta = 0) in every sweep;
 * adaptive temperature schedules (equal estimated swap rejection per edge),
   per-temperature step sizes and a diagonal preconditioner;
-* random-walk Metropolis, MALA and HMC as local explorers;
+* random-walk Metropolis, MALA, HMC and ensemble moves (stretch,
+  differential evolution) as local explorers, alone or combined;
+* log-evidence from every run (stepping stone and thermodynamic integration);
+* Stan models and posteriordb posteriors through BridgeStan;
 * many independent posteriors (for example one per dataset) in one run;
 * diagnostics that report when a run should not be trusted: swap rejection
   per edge, round-trip rate, barrier estimate, non-finite counters, and
@@ -32,6 +35,9 @@ sweeps is 0.09 [0.057, 0.108] for NRPT and 0.34 [0.31, 0.38] for reversible
 PT.*
 
 ## Where to start
+
+* [What's new](changelog.md) in 0.2.0 (in development): `nrptorch.sample`,
+  log-evidence, ensemble explorers, Stan models.
 
 * [Installation](installation.md) and the [quickstart](quickstart.md).
 * [How NRPT works](concepts.md): why tempering helps on multimodal targets and
