@@ -439,7 +439,6 @@ class PyroModelPath:
           distribution masks both exempt entries: Pyro's value validation ignores masks).
         If the unvalidated re-run itself fails (e.g. a non-PD covariance), both are -inf. Results
         are attached to ``row``'s autograd graph (zero gradient), so gradient explorers reject."""
-        self.n_invalid_states += 1
         ninf = torch.full((), float("-inf"), dtype=row.dtype, device=row.device)
         lp, ll = ninf, ninf
         try:  # constructor-time checks only (no scoring): did an invalid parameter raise?
@@ -461,6 +460,8 @@ class PyroModelPath:
                 ll = ll_all
         except Exception:  # noqa: BLE001 - the state is invalid either way
             pass
+        if not (bool(torch.isfinite(lp)) and bool(torch.isfinite(ll))):
+            self.n_invalid_states += 1  # counted only when the state really scores -inf
         zero = (row * 0).sum() if row.requires_grad else 0.0
         return lp + zero, ll + zero
 

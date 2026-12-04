@@ -462,3 +462,16 @@ def test_distribution_mask_inside_independent():
         ll = PyroModelPath(model, vectorize=vec).log_likelihood(torch.tensor([[-1.0], [1.0], [-2.0]], dtype=F64))
         assert torch.allclose(ll[:2], torch.tensor([1.0, -1.0], dtype=F64)), ll  # a = e^-1 > 0.2, a = e
         assert ll[2] == float("-inf")  # a = e^-2 < 0.2: the unmasked observation is outside
+
+
+def test_invalid_state_count_excludes_masked_only_states():
+    """Review r10: states whose only validation failure is a masked observation are valid and
+    are not counted as invalid."""
+    def model():
+        a = pyro.sample("a", dist.LogNormal(torch.tensor(0.0, dtype=F64), 1.0))
+        with poutine.mask(mask=False):
+            pyro.sample("y", dist.Uniform(torch.zeros_like(a), a), obs=torch.tensor(1.0, dtype=F64))
+    mp = PyroModelPath(model)
+    n0 = mp.n_invalid_states
+    ll = mp.log_likelihood(torch.tensor([[-1.0], [1.0], [-2.0]], dtype=F64))
+    assert torch.equal(ll, torch.zeros(3, dtype=F64)) and mp.n_invalid_states == n0

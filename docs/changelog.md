@@ -15,6 +15,14 @@
 * **Ensemble explorers and kernel combinations.** `StretchMove` and `DEMove`
   (walkers across ladders), `Mixture` and `Cycle` with per-component tuning,
   and the `Untempered` baseline sampler. See [Local explorers](guide/explorers.md).
+* **Pyro models.** `nrptorch.pyro.NRPTPyro(model, model_args)` samples an
+  ordinary Pyro model's posterior (continuous latents) with NRPT. It runs from
+  the prior to the posterior in Pyro's unconstrained space, evaluates batches
+  with a check against a per-state loop, scores invalid states the way Pyro's
+  validation defines them, and reports the log marginal likelihood (extra
+  `nrptorch[pyro]`). On a label-switching mixture, every NRPT ladder visits both
+  labellings, while all four NUTS chains stay in one. See
+  [Pyro models](guide/pyro.md).
 * **Stan models and posteriordb.** `nrptorch.stan` provides `StanDensity`,
   `stan_path` and `from_posteriordb` (extra `nrptorch[stan]`), plus
   `MultivariateNormalReference` for full-covariance references. See

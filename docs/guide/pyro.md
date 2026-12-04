@@ -22,7 +22,18 @@ P(mu[0] > mu[1]) per ladder: [0.45 0.48 0.48 0.48 0.57 0.48 0.48 0.46] (exact 0.
 
 Every ladder visits both labellings of the mixture.
 
-NUTS_COMPARISON
+![NUTS and NRPT on the label-switching mixture](../figures/fig_pyro_label_switching.png)
+
+**NRPT against NUTS on this model** (200 observations, script
+[`examples/pyro_label_switching.py`](https://github.com/StarostinV/nrptorch/blob/main/examples/pyro_label_switching.py)):
+
+* Each of 4 NUTS chains (`pyro.infer.MCMC`, 1000 warmup and 2000 draws each)
+  had **0.00** of its draws with μ₁ > μ₂: all four stayed in the same labelling.
+* The 8 NRPT ladders (16 temperatures, 1000 warmup and 2000 sweeps) had
+  0.45–0.57, pooled 0.485, against the exact 0.5.
+* The run times, 44 s for NUTS and 12 s for NRPT on CPU, are for information
+  only. This demonstrates label mixing, not an equal-budget efficiency
+  comparison.
 
 ## How a Pyro model becomes a path
 

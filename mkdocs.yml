@@ -62,6 +62,7 @@ nav:
       - Diagnostics: guide/diagnostics.md
       - Checkpoint and resume: guide/checkpoint.md
       - Devices and dtypes: guide/devices.md
+      - Pyro models: guide/pyro.md
       - Stan models and posteriordb: guide/stan.md
   - API reference:
       - One-call interface: api/api.md
@@ -73,6 +74,7 @@ nav:
       - Diagnostics functions: api/diagnostics.md
       - Exchange kernels: api/exchange.md
       - Untempered sampler: api/untempered.md
+      - Pyro adapter: api/pyro.md
       - Stan adapter: api/stan.md
   - What's new: changelog.md
   - Development: development.md

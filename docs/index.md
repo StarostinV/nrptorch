@@ -15,7 +15,7 @@ What the library provides:
 * random-walk Metropolis, MALA, HMC and ensemble moves (stretch,
   differential evolution) as local explorers, alone or combined;
 * log-evidence from every run (stepping stone and thermodynamic integration);
-* Stan models and posteriordb posteriors through BridgeStan;
+* Pyro models, and Stan models and posteriordb posteriors through BridgeStan;
 * many independent posteriors (for example one per dataset) in one run;
 * diagnostics that report when a run should not be trusted: swap rejection
   per edge, round-trip rate, barrier estimate, non-finite counters, and
@@ -37,7 +37,7 @@ PT.*
 ## Where to start
 
 * [What's new](changelog.md) in 0.2.0 (in development): `nrptorch.sample`,
-  log-evidence, ensemble explorers, Stan models.
+  log-evidence, ensemble explorers, Pyro and Stan models.
 
 * [Installation](installation.md) and the [quickstart](quickstart.md).
 * [How NRPT works](concepts.md): why tempering helps on multimodal targets and

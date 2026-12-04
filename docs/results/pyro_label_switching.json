@@ -1,0 +1,39 @@
+{
+ "nuts_frac": [
+  0.0,
+  0.0,
+  0.0,
+  0.0
+ ],
+ "nrpt_frac": [
+  0.453,
+  0.479,
+  0.481,
+  0.481,
+  0.566,
+  0.477,
+  0.485,
+  0.457
+ ],
+ "nuts_pooled": 0.0,
+ "nrpt_pooled": 0.48487499999999994,
+ "nuts_seconds": 44.0,
+ "nrpt_seconds": 11.8,
+ "nrpt_round_trip_rate": 0.02425,
+ "nrpt_barrier": 3.7336192106340573,
+ "config": {
+  "nuts": {
+   "chains": 4,
+   "warmup": 1000,
+   "samples": 2000
+  },
+  "nrpt": {
+   "K": 16,
+   "B": 8,
+   "warmup": 1000,
+   "sweeps": 2000
+  }
+ },
+ "torch": "2.11.0+cu128",
+ "pyro": "1.9.2"
+}
