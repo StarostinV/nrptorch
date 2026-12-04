@@ -434,3 +434,18 @@ def test_masked_observations_outside_support_are_ignored():
         assert torch.allclose(ll, torch.tensor([1.0, -1.0], dtype=F64))  # only y=0.2 counts: -log a
         ll = PyroModelPath(tensor_mask, (y, torch.tensor([True, True])), vectorize=vec).log_likelihood(u)
         assert ll[0] == float("-inf") and torch.isfinite(ll[1])
+
+
+def test_ensemble_explorer_and_evidence():
+    """Explorers by name as in nrptorch.sample, including an ensemble move (ensemble units for
+    R-hat); the run reports the model's log marginal likelihood (conjugate: analytic)."""
+    s = NRPTPyro(normal_model, (Y,), n_temperatures=8, explorer="stretch", seed=0)
+    r = s.run(warmup=512, n_sweeps=1500)
+    assert r.unconstrained.shape[1] == 16  # W = max(2D, 4) = 4 walkers, 4 ensembles
+    m, sd = _conjugate()
+    assert abs(float(r.samples["mu"].mean()) - m) < 0.05
+    # log p(y) = log N(Y; 0, 4 I + 0.25 I...) for mu ~ N(0, 4); sigma's prior integrates to 1
+    n = len(Y)
+    cov = 0.25 * torch.eye(n, dtype=F64) + 4.0 * torch.ones(n, n, dtype=F64)
+    truth = float(torch.distributions.MultivariateNormal(torch.zeros(n, dtype=F64), cov).log_prob(Y))
+    assert abs(r.log_evidence - truth) < 5 * r.evidence.mcse + 0.05

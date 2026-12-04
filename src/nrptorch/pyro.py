@@ -52,7 +52,6 @@ except ImportError as e:  # pragma: no cover
 
 from .adaptation import AdaptationConfig
 from .diagnostics import summarize
-from .explorers import HMC, MALA, RandomWalkMH
 from .paths import GeometricPath
 from .sampler import NRPT
 
@@ -580,23 +579,24 @@ class PyroResult:
     warmup: dict = field(default_factory=dict)
     state: Any = None
     coordinate_names: list = field(default_factory=list)
+    evidence: Any = None  # nrptorch.evidence.EvidenceResult: log marginal likelihood of the model
+
+    @property
+    def log_evidence(self) -> float:
+        """Stepping-stone estimate of the model's log marginal likelihood (the path runs from
+        the prior to the posterior). All estimators: ``evidence``."""
+        return self.evidence.log_z
 
     def to_arviz(self):
+        """ArviZ data with one chain per ladder (with an ensemble explorer, chains of one ensemble
+        are not independent)."""
+        import inspect
+
         import arviz as az
         post = {k: v.detach().cpu().numpy().swapaxes(0, 1) for k, v in self.samples.items()}
-        return az.from_dict(posterior=post)
-
-
-def _make_explorer(name: str, D: int, n_leapfrog: int):
-    if name == "rwm":
-        return RandomWalkMH(RandomWalkMH.default_step(D))
-    if name == "mala":
-        return MALA(MALA.default_step(D))
-    if name == "hmc":
-        h = HMC(1.0, n_leapfrog=n_leapfrog)
-        h.step_size = h.default_step(D)
-        return h
-    raise ValueError(f"explorer must be 'rwm', 'mala' or 'hmc', got {name!r}")
+        if "posterior" in inspect.signature(az.from_dict).parameters:  # ArviZ < 1.0
+            return az.from_dict(posterior=post)
+        return az.from_dict({"posterior": post})
 
 
 class NRPTPyro:
@@ -606,18 +606,27 @@ class NRPTPyro:
     """
 
     def __init__(self, model, model_args=(), model_kwargs=None, *, n_temperatures: int = 32,
-                 n_ladders: int = 8, explorer: str = "rwm", n_local_steps: int = 1,
-                 n_leapfrog: int = 8, exchange: str = "deo", device="cpu",
+                 n_ladders: Optional[int] = None, explorer="rwm", n_local_steps: int = 1,
+                 n_leapfrog: int = 8, ensemble_size: Optional[int] = None, exchange: str = "deo",
+                 device="cpu",
                  dtype: torch.dtype = torch.float64, seed: int = 0,
                  max_plate_nesting: Optional[int] = None, vectorize: bool = True, check: bool = True):
         self.model_path = PyroModelPath(model, model_args, model_kwargs, max_plate_nesting,
                                         vectorize, check, device=device, dtype=dtype)
         mp = self.model_path
         self.path = GeometricPath(mp.log_prior, mp.sample_prior, log_likelihood=mp.log_likelihood)
-        self.sampler = NRPT(self.path, _make_explorer(explorer, mp.D, n_leapfrog),
-                            n_temperatures=n_temperatures, n_ladders=n_ladders,
+        from .api import make_explorer
+        ex = make_explorer(explorer, mp.D, n_leapfrog) if isinstance(explorer, str) else explorer
+        if getattr(ex, "ensemble", False):  # as in nrptorch.sample
+            W = ensemble_size if ensemble_size is not None else max(2 * mp.D, 4)
+            B = n_ladders if n_ladders is not None else 4 * W
+        else:
+            if ensemble_size is not None:
+                raise ValueError("ensemble_size applies only to ensemble explorers")
+            W, B = None, (n_ladders if n_ladders is not None else 8)
+        self.sampler = NRPT(self.path, ex, n_temperatures=n_temperatures, n_ladders=B,
                             n_local_steps=n_local_steps, exchange=exchange, device=device,
-                            dtype=dtype, seed=seed)
+                            dtype=dtype, seed=seed, ensemble_size=W)
 
     def run(self, warmup: int = 2048, n_sweeps: int = 4096, thin: int = 1,
             adaptation: Optional[AdaptationConfig] = None) -> PyroResult:
@@ -629,7 +638,11 @@ class NRPTPyro:
         res = s.sample(st, n_sweeps, thin=thin)
         u = res.samples  # (S, B, D)
         names = self.model_path.coordinate_names()
-        per = summarize(u, names) if u.shape[0] >= 4 else {}
+        import warnings as _w
+        with _w.catch_warnings():
+            _w.simplefilter("ignore")
+            units = res.independent_units()  # ensembles: ensemble means
+        per = summarize(units, names) if units.shape[0] >= 4 and units.shape[1] >= 2 else {}
         site_summary = {}
         for st_ in self.model_path.sites:
             keys = [k for k in names if k == st_.name or k.startswith(st_.name + "[")]
@@ -648,4 +661,5 @@ class NRPTPyro:
                           f"region", stacklevel=2)
         return PyroResult(samples=self.model_path.constrain(u), unconstrained=u,
                           diagnostics=diag, site_summary=site_summary,
-                          warmup=winfo, state=res.state, coordinate_names=names)
+                          warmup=winfo, state=res.state, coordinate_names=names,
+                          evidence=res.evidence)
